@@ -2,6 +2,21 @@
 
 Verified against the live OpenAPI spec (`https://api.conductor.build/v0/openapi.json`, fetched 2026-07-04; title "Roundhouse public API" v0.0.1). All endpoints are marked `x-conductor-stability: experimental` — expect drift; keep every call inside `conductorClient.ts`.
 
+## The local connected-apps MCP server (Conductor sends)
+
+Separate from the cloud API described in the rest of this document: to send a capture to a Conductor (PRD F7), the macOS app talks directly to the Conductor desktop app's **local** MCP server on the same Mac, signing in with OAuth rather than an API key. Neither Convex nor the `/v0` API is involved. Code: `packages/whistle-core/Sources/WhistleCore/ConductorMCP/`.
+
+The facts below come from `strings` on Conductor 0.107.2's native server and from in-session tool schemas. **They are strong hints, not yet confirmed against a live endpoint.**
+
+| Fact | Consequence for Whistle |
+|---|---|
+| Routes are `/app-mcp` and `/app-mcp/.well-known/oauth-protected-resource` | The metadata URL is suffix-style, not RFC 9728 path insertion. Discovery tries the `WWW-Authenticate` `resource_metadata` value, then the suffix form, then the RFC form. |
+| The port is a persisted *preferred* port and moves if taken | The user re-pastes the address; credentials and saved chats are not keyed by port. |
+| Tokens are verified against Roundhouse identity keys (claims include `client_kind`, `client_id`, `scp`, `aud`) | The authorization server is very likely Conductor's cloud, so sign-in opens in the default browser. |
+| `SendSessionMessage` takes `{sessionId, messageId, message, mode?: "steer" \| "queue"}`, default `steer` | Whistle always sends `queue`. Whether a repeated `messageId` is deduped is unknown (the cloud API does not dedupe, unknown #6 below). |
+| `GetSessions` takes `{ids}`; unreadable ids come back in `missingIds` | A pasted chat link is valid when its id is not missing. |
+| `ListSessions` `filter.workspaceIds` defaults to the caller's own workspace, and no tool that lists Conductors was found | v1 adds Conductors by pasting a chat link. |
+
 ## Hosts and environments
 
 There are exactly two Conductor API deployments (verified against the Conductor repo, 2026-07-28):

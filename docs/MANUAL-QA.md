@@ -77,30 +77,119 @@ the box when you've personally observed the expected outcome.
   onboarding state — delete the app's UserDefaults domain
   `build.conductor.whistle.app` and any GRDB store under Application
   Support), install Whistle, and time yourself from first launch through
-  a completed real capture reaching *Ready*.
+  a completed test capture appearing in the Conductor's chat.
   **Expected outcome:** under 5 minutes total (PRD activation success
   metric). Record the actual time.
-- [ ] **Action:** Walk the wizard step order exactly: sign in → combined
-  mic+speech permission screen → API key + validation → project step →
-  guided test capture → screenshot upsell.
-  **Expected outcome:** project step is skipped/auto-selected if the
-  account has exactly one Conductor project, shown as a picker otherwise;
-  screen-recording is never presented as a blocking step before the first
-  capture, only as a post-capture upsell.
+- [ ] **Action:** Walk the wizard step order exactly: connect Conductor →
+  pick a Conductor chat → combined mic+speech permission screen → guided
+  test capture → screenshot upsell → "You're all set".
+  **Expected outcome:** no Whistle (Auth0) sign-in and no Conductor API
+  key is requested anywhere; the test-capture screen names the chosen
+  Conductor; screen recording is only offered after the first capture, and
+  the upsell says Conductors receive text only; the last screen's cloud
+  planning link opens Settings → Account, and the window closes by itself
+  a few seconds later.
 - [ ] **Action:** Deny mic, deny speech, and leave screen-recording
   unresolved, all on the combined permission screen; continue through the
   wizard.
   **Expected outcome:** wizard proceeds with degraded-mode messaging
-  (never hard-blocks on these three); only sign-in and API key validation
-  are hard gates.
+  (never hard-blocks on these three); only the two Conductor steps
+  (connect, add a chat) are hard gates.
 - [ ] **Action:** Kill the app mid-wizard (after the permission step,
   before test-capture) and relaunch.
   **Expected outcome:** wizard resumes at the correct step; earlier
   permission grants are not lost or re-prompted.
+- [ ] **Action:** Upgrade over an install that stopped partway through the
+  old sign-in-first wizard, then one that had finished it.
+  **Expected outcome:** the unfinished one restarts at "Connect Whistle to
+  Conductor" with permission grants kept; the finished one shows no wizard.
 - [ ] **Action:** Grant screen-recording via the post-first-capture
   upsell, which forces an app relaunch.
   **Expected outcome:** onboarding-completion state and wizard progress
   survive the relaunch; the app doesn't re-show completed steps.
+
+---
+
+## Conductor (local MCP)
+
+Prerequisites: Conductor 0.107.2 or later running; Settings → Remote
+control on; "Allow other apps to control Conductor over MCP" on. **None of
+this has been verified against a live Conductor endpoint yet** — the
+automated tests run against fakes.
+
+- [ ] **Action (endpoint facts, record in the PR):** `curl -i -X POST
+  <address>`, then fetch both metadata documents. Connect Whistle once and
+  record the `tools/list` names (temporary log line, removed before merge).
+  **Expected outcome:** a 401 with a `WWW-Authenticate` header; note the
+  authorization server host, whether `registration_endpoint` exists,
+  `scopes_supported` and `code_challenge_methods_supported` (S256 is
+  required); the tool list includes `SendSessionMessage` and
+  `GetSessions`. Note whether any tool lists Conductors.
+- [ ] **Action:** In the wizard (or Settings → Conductor), paste the
+  address from Conductor's "Copy address" and Connect.
+  **Expected outcome:** the default browser opens, sign-in completes, the
+  tab says Whistle is connected, and Whistle moves on. Whistle appears
+  under connected apps in Conductor's settings.
+- [ ] **Action:** Start Connect, then click Cancel; start again and close
+  the browser tab without finishing.
+  **Expected outcome:** Cancel returns to the form at once; the abandoned
+  sign-in can be cancelled (or times out after 5 minutes) and a later
+  Connect works.
+- [ ] **Action:** Add a Conductor by pasting its chat link. Then try a
+  `conductor://conductor?id=…` link and a random UUID.
+  **Expected outcome:** the chat is added under its name; the other two are
+  rejected with a message saying why, and nothing is saved.
+- [ ] **Action:** Test capture: speak, type notes, press Return.
+  **Expected outcome:** the panel closes; the Conductor's chat gets one
+  user message containing the transcript, a blank line, then the notes, and
+  the Conductor starts work. History gets no new entry.
+- [ ] **Action:** Send while the Conductor is mid-turn.
+  **Expected outcome:** the message waits for the turn to end (queue mode);
+  the running turn is not steered.
+- [ ] **Action:** Quit and relaunch Whistle, then send.
+  **Expected outcome:** no keychain prompt at launch, no browser; the send
+  works.
+- [ ] **Action:** Wait past access-token expiry, then send.
+  **Expected outcome:** the token refreshes silently and the send works.
+- [ ] **Action:** Revoke Whistle in Conductor's settings, then send.
+  **Expected outcome:** the panel keeps the draft and offers "Reconnect";
+  after reconnecting, Submit delivers exactly one message.
+- [ ] **Action:** Quit Conductor and Submit; start Conductor and Retry.
+  **Expected outcome:** an unreachable notice with the draft preserved;
+  Retry delivers exactly once.
+- [ ] **Action:** Force a send whose response is lost after Conductor
+  accepted it, then Retry.
+  **Expected outcome:** Retry reuses the same `messageId` — record whether
+  Conductor dedupes it, errors, or posts twice.
+- [ ] **Action:** Turn off "Allow other apps to control Conductor over MCP",
+  then send.
+  **Expected outcome:** the notice names that setting.
+- [ ] **Action:** Restart Conductor and check the address. Then occupy its
+  port before launching it (`nc -l <port>`), confirm it moved, and paste the
+  new address in Settings → Conductor.
+  **Expected outcome:** the address is stable across a normal restart; after
+  a move, sending works with at most one reconnect and saved chats are kept.
+- [ ] **Action:** Open the panel's "TO:" menu; switch between a Conductor
+  and a cloud project while signed out; try a screenshot-only capture with a
+  Conductor selected.
+  **Expected outcome:** Conductors are listed above projects; the sign-in
+  notice shows only for a project; Submit is disabled for screenshot-only,
+  and the panel says the screenshot isn't sent to Conductors.
+- [ ] **Action:** In Settings → Conductor, rename and remove chats, change
+  the default, Disconnect and Connect.
+  **Expected outcome:** status is accurate and changes show on the next
+  panel open. A still-valid last-used destination wins over the default.
+- [ ] **Action:** Signed out of Whistle, open the status-item menu, every
+  Settings tab, and History.
+  **Expected outcome:** no error states; the menu reads "Sign in for cloud
+  planning…".
+- [ ] **Action:** On the release-signed build, sign in with both a
+  `127.0.0.1` and a `localhost` address; verify the DMG with `spctl -a -vv`.
+  **Expected outcome:** the sandboxed app binds the loopback listener
+  (preferred port 47823, any free port if taken) and reaches both
+  addresses; Gatekeeper accepts the DMG.
+- [ ] **Action:** Run `xcodebuild test`.
+  **Expected outcome:** no keychain prompt and no browser window.
 
 ---
 
@@ -409,7 +498,7 @@ view, not a duplicate of the instructions).
 
 ## Summary
 
-- **6 sections**, **47 checklist items** total.
+- **8 sections**, **71 checklist items** total.
 - Items requiring hardware/OS this host cannot provide (explicitly
   unchecked, not merely "not yet done"): macOS 26 dictation runtime
   verification, macOS 14 hardware verification.
