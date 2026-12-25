@@ -146,6 +146,15 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
     private let authStateProvider: @MainActor () -> AuthState
     private let requestSignIn: @MainActor () -> Void
 
+    private let conductorTargetsProvider: @MainActor () -> [ConductorTarget]
+    private let defaultConductorTargetId: @MainActor () -> String?
+    private let sendToConductor: @MainActor (_ sessionId: String, _ messageId: String, _ text: String) async
+        -> Result<Void, ConductorSendFailure>
+    private let prepareConductor: @MainActor () -> Void
+    /// Runs sign-in again; `true` once connected.
+    private let reconnectConductor: @MainActor () async -> Bool
+    private let openConductorSettings: @MainActor () -> Void
+
     private var panel: NSPanel?
     private var viewModel: CaptureViewModel?
     private var hostingView: NSHostingView<CaptureView>?
@@ -234,6 +243,7 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
     var isCaptureSessionActive: Bool { panelPresented || hasPreservedDraft || isPresentationPending }
     var currentViewModel: CaptureViewModel? { viewModel }
     func submitCurrentForTesting() { handleSubmit() }
+    func conductorNoticeActionForTesting() { handleConductorNoticeAction() }
     func requestSignInForTesting() { handleSignIn() }
     func dismissPreservingDraftForTesting() { dismissPreservingDraft() }
 
@@ -246,7 +256,7 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
         NSLog("Whistle: capture trigger->interactive took \(Int(seconds * 1000))ms")
     }
 
-    public init(
+    init(
         store: CaptureStore,
         screenshotService: ScreenshotService = ScreenshotService(),
         mode: CapturePanelMode = CapturePanelMode.current(),
@@ -258,6 +268,14 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
         transcriptionServiceFactory: @escaping () -> any TranscriptionService = { TranscriptionServiceFactory.make() },
         authStateProvider: @escaping @MainActor () -> AuthState = { .signedIn },
         requestSignIn: @escaping @MainActor () -> Void = {},
+        conductorTargetsProvider: @escaping @MainActor () -> [ConductorTarget] = { [] },
+        defaultConductorTargetId: @escaping @MainActor () -> String? = { nil },
+        sendToConductor: @escaping @MainActor (String, String, String) async -> Result<Void, ConductorSendFailure> = { _, _, _ in
+            .failure(ConductorSendFailure(message: "Connect a Conductor to send this capture.", action: .openSettings))
+        },
+        prepareConductor: @escaping @MainActor () -> Void = {},
+        reconnectConductor: @escaping @MainActor () async -> Bool = { false },
+        openConductorSettings: @escaping @MainActor () -> Void = {},
         windowOps: CaptureWindowOps = CaptureWindowOps()
     ) {
         self.store = store
@@ -272,6 +290,12 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
         self.transcriptionServiceFactory = transcriptionServiceFactory
         self.authStateProvider = authStateProvider
         self.requestSignIn = requestSignIn
+        self.conductorTargetsProvider = conductorTargetsProvider
+        self.defaultConductorTargetId = defaultConductorTargetId
+        self.sendToConductor = sendToConductor
+        self.prepareConductor = prepareConductor
+        self.reconnectConductor = reconnectConductor
+        self.openConductorSettings = openConductorSettings
         super.init()
     }
 
@@ -331,6 +355,7 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
                 showPanel(panel)
                 onTimingMeasured(Date().timeIntervalSince(start))
             }
+            prepareConductorIfSelected(viewModel)
             return
         }
 
@@ -360,6 +385,13 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
             viewModel.beginCapture(preFill: preFill)
             showPanel(panel)
             onTimingMeasured(Date().timeIntervalSince(start))
+        }
+        prepareConductorIfSelected(viewModel)
+    }
+
+    private func prepareConductorIfSelected(_ viewModel: CaptureViewModel) {
+        if case .conductor = viewModel.selectedDestination {
+            prepareConductor()
         }
     }
 
@@ -457,7 +489,9 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
             requestMicPermission: requestMicPermission,
             speechPermissionStatus: speechPermissionStatus,
             requestSpeechPermission: requestSpeechPermission,
-            refreshProjectsIfStale: refreshProjectsIfStale
+            refreshProjectsIfStale: refreshProjectsIfStale,
+            conductorTargetsProvider: conductorTargetsProvider,
+            defaultConductorTargetId: defaultConductorTargetId
         )
 
         let captureView = CaptureView(
@@ -466,7 +500,9 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
             onEscape: { [weak self] in self?.handleEscape() },
             onHistory: { [weak self] in self?.onHistoryRequested() },
             onSettings: { [weak self] in self?.onSettingsRequested() },
-            onSignIn: { [weak self] in self?.handleSignIn() }
+            onSignIn: { [weak self] in self?.handleSignIn() },
+            onConductorNoticeAction: { [weak self] in self?.handleConductorNoticeAction() },
+            onConnectConductor: { [weak self] in self?.openConductorSettings() }
         )
 
         let hosting = NSHostingView(rootView: captureView)
@@ -576,6 +612,19 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
     // MARK: - Submit / dismiss (plan U8 fix #4)
 
     private func handleSubmit() {
+        if let viewModel {
+            if case .conductor = viewModel.selectedDestination {
+                submitToConductor(viewModel)
+                return
+            }
+            // Nothing to send to at all: point at Conductor, not sign-in.
+            if viewModel.selectedDestination == nil, authStateProvider() == .signedOut {
+                viewModel.conductorNotice = ConductorSendFailure(
+                    message: "Connect a Conductor to send this capture.", action: .openSettings
+                )
+                return
+            }
+        }
         let authState = authStateProvider()
         guard authState == .signedIn else {
             switch authState {
@@ -593,6 +642,52 @@ public final class CapturePanelController: NSObject, NSWindowDelegate {
         if case .submitted(let clientId)? = result {
             NSLog("Whistle: capture submitted, clientId=%@", clientId)
             onCaptureSubmitted(clientId)
+        }
+    }
+
+    /// Sends inline: no sign-in and no local queue. On failure the panel
+    /// keeps the draft and says why.
+    private func submitToConductor(_ viewModel: CaptureViewModel) {
+        guard !viewModel.isSendingToConductor, let payload = viewModel.conductorPayload() else { return }
+        let clientId = viewModel.clientId
+        viewModel.isSendingToConductor = true
+        viewModel.conductorNotice = nil
+        // Freeze the text so it matches what was sent.
+        viewModel.stopTranscription()
+
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await sendToConductor(payload.sessionId, payload.messageId, payload.text)
+            viewModel.isSendingToConductor = false
+            // Clear (or a replacement capture) during the send means the
+            // panel now holds something else: leave it alone.
+            let isSameCapture = self.viewModel === viewModel && viewModel.clientId == clientId
+            switch result {
+            case .success:
+                viewModel.noteSent(to: .conductor(sessionId: payload.sessionId))
+                if isSameCapture { closePanel() }
+                NSLog("Whistle: capture sent to Conductor, clientId=%@", clientId)
+                onCaptureSubmitted(clientId)
+            case let .failure(failure):
+                guard isSameCapture else { return }
+                viewModel.conductorNotice = failure
+                if panelPresented { viewModel.resumeDraftAfterFailedSend() }
+            }
+        }
+    }
+
+    private func handleConductorNoticeAction() {
+        guard let viewModel, let notice = viewModel.conductorNotice else { return }
+        switch notice.action {
+        case .retry:
+            handleSubmit()
+        case .openSettings:
+            openConductorSettings()
+        case .reconnect:
+            Task { [weak self] in
+                guard let self, await reconnectConductor() else { return }
+                viewModel.conductorNotice = nil
+            }
         }
     }
 

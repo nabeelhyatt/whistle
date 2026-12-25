@@ -9,6 +9,12 @@
 	<key>com.apple.security.network.client</key>
 	<true/>
 	<!--
+	Conductor sign-in only: the OAuth redirect comes back to a listener that
+	binds 127.0.0.1 and lives for one sign-in (LoopbackBrowserFlow).
+	-->
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<!--
 	Sparkle 2 sandboxing (TECH-SPEC §10, plan U11): the app stays sandboxed
 	(app-sandbox above is NOT disabled) and uses Sparkle's Installer XPC
 	Service, which is bundled prebuilt inside Sparkle.framework's

@@ -1,16 +1,15 @@
 // OnboardingWindow.swift
-// First-run wizard, EXACTLY the reordered PRD F5.1 flow (TECH-SPEC §4.1
-// OnboardingWindow row, plan U10):
+// First-run wizard, Conductor-first (PRD F5.1):
 //
-//   (1) sign in                       — hard gate (AuthController)
-//   (2) ONE combined mic+speech screen — never blocks (PermissionStep.swift)
-//   (3) Conductor API key              — hard gate (inline conductor.validateKey)
-//   (4) default project                — auto-selected, NO step shown, when the
-//                                        account has exactly one project
-//   (5) guided test capture            — hotkey affordance inline, not a step
-//   (6) screen-recording upsell        — AFTER the first successful test
+//   (1) connect Conductor             — hard gate (ConductorSetupStep.swift)
+//   (2) pick a Conductor chat         — hard gate
+//   (3) ONE combined mic+speech screen — never blocks (PermissionStep.swift)
+//   (4) guided test capture            — hotkey affordance inline, not a step
+//   (5) screen-recording upsell        — AFTER the first successful test
 //                                        capture; non-blocking (§4.3 relaunch
 //                                        handling)
+//
+// Cloud planning (sign-in, API keys, default project) is set up in Settings.
 //
 // Wizard progress (current step + per-permission grant state) persists
 // across app relaunch (PRD F5.1: the screen-recording grant can itself
@@ -24,9 +23,12 @@ import WhistleCore
 
 // MARK: - Wizard steps
 
-/// The reordered F5.1 steps. Raw values are the persistence format — do not
+/// The F5.1 steps. `signIn`, `apiKey` and `projectSelection` are no longer
+/// reached; they stay so persisted state still decodes. Raw values are the persistence format — do not
 /// renumber/rename without a migration thought.
 public enum OnboardingStep: String, Codable, Equatable, CaseIterable, Sendable {
+    case conductorConnect
+    case conductorPick
     case signIn
     case permissions
     case apiKey
@@ -46,19 +48,35 @@ public struct OnboardingState: Codable, Equatable, Sendable {
     public var speechGranted: Bool
     public var testCaptureCompleted: Bool
     public var completed: Bool
+    /// `nil` in state saved by the sign-in-first wizard.
+    public var flowVersion: Int?
+
+    public static let currentFlowVersion = 2
 
     public init(
-        step: OnboardingStep = .signIn,
+        step: OnboardingStep = .conductorConnect,
         micGranted: Bool = false,
         speechGranted: Bool = false,
         testCaptureCompleted: Bool = false,
-        completed: Bool = false
+        completed: Bool = false,
+        flowVersion: Int? = OnboardingState.currentFlowVersion
     ) {
         self.step = step
         self.micGranted = micGranted
         self.speechGranted = speechGranted
         self.testCaptureCompleted = testCaptureCompleted
         self.completed = completed
+        self.flowVersion = flowVersion
+    }
+
+    /// Restarts an unfinished older wizard at the new first step, keeping
+    /// permission grants. Finished users are left alone.
+    public func migrated() -> OnboardingState {
+        guard !completed, flowVersion != Self.currentFlowVersion else { return self }
+        var state = self
+        state.step = .conductorConnect
+        state.flowVersion = Self.currentFlowVersion
+        return state
     }
 }
 
@@ -116,38 +134,18 @@ public final class OnboardingViewModel: ObservableObject {
     @Published public private(set) var speechState: PermissionState = .notDetermined
     @Published public private(set) var speechModelAvailability: SpeechModelAvailability?
 
-    // Step 3 (API key)
-    @Published public var apiKeyLabel: String = "Default"
-    @Published public var apiKeyInput: String = ""
-    @Published public private(set) var isValidatingKey = false
-    @Published public private(set) var apiKeyError: String?
-    /// Set on a successful `staging`-environment key entry (staging-keys plan
-    /// R5); drives the inline "Connected to Conductor staging." confirmation
-    /// under the field. `nil` before any successful entry, or after a prod
-    /// entry.
-    @Published public private(set) var connectedEnvironment: ConductorEnvironment?
-
-    // Step 4 (project)
-    @Published public private(set) var projects: [Project] = []
-    @Published public var selectedProjectId: String?
+    // Step 1 (connect)
+    @Published public var addressInput: String = ""
+    // Step 2 (pick)
+    @Published public var chatLinkInput: String = ""
 
     // Step 6 (screen-recording upsell)
     @Published public private(set) var screenRecordingGranted = false
     @Published public private(set) var needsRelaunchForScreenRecording = false
 
-    // Sign-in
-    @Published public private(set) var isSigningIn = false
-    @Published public private(set) var signInError: String?
-
     /// True once the wizard has fully completed (persisted — the app shows
     /// the wizard on first run only).
     public var isCompleted: Bool { state.completed }
-
-    /// True when the app is running without a configured Auth0 tenant and
-    /// sign-in goes through the local dev fallback (`DevSignInAuthProvider`)
-    /// — the sign-in step shows an explanatory message and a "Continue with
-    /// local dev sign-in" button instead of the real Sign In button.
-    public var usesDevSignIn: Bool { auth.isDevSignIn }
 
     /// Whether the test capture has been submitted at least once — gates
     /// the screenshot upsell (PRD F5.1 step 6: AFTER first successful test
@@ -159,17 +157,16 @@ public final class OnboardingViewModel: ObservableObject {
     /// the REAL capture panel (plan U10).
     public var onTriggerTestCapture: () -> Void = {}
 
-    /// Wired to open Settings (the "change" affordance next to the hotkey
-    /// line on the test-capture screen).
-    public var onOpenSettings: () -> Void = {}
+    /// Wired to open Settings ("change" next to the hotkey line, and the
+    /// cloud planning link on the last screen).
+    public var onOpenSettings: (SettingsSection) -> Void = { _ in }
 
     /// Fires when the wizard reaches `.done` so the window can close.
     public var onCompleted: () -> Void = {}
 
     // MARK: Dependencies
 
-    private let auth: AuthController
-    private let convex: any ConvexServiceProtocol
+    let conductor: ConductorController
     private let permissions: OnboardingPermissions
     private let screenRecording: ScreenRecordingAccess
     private let stateStore: any OnboardingStateStoring
@@ -178,56 +175,68 @@ public final class OnboardingViewModel: ObservableObject {
         didSet { stateStore.save(state) }
     }
 
-    public init(
-        auth: AuthController,
-        convex: any ConvexServiceProtocol,
+    init(
+        conductor: ConductorController,
         permissions: OnboardingPermissions,
         screenRecording: ScreenRecordingAccess,
         stateStore: any OnboardingStateStoring
     ) {
-        self.auth = auth
-        self.convex = convex
+        self.conductor = conductor
         self.permissions = permissions
         self.screenRecording = screenRecording
         self.stateStore = stateStore
 
         // Resume exactly where a prior run left off (PRD F5.1 persistence
         // requirement) — including per-permission grant state.
-        let restored = stateStore.load()
+        let loaded = stateStore.load()
+        let restored = loaded.migrated()
+        if restored != loaded { stateStore.save(restored) }
         self.state = restored
         self.step = restored.completed ? .done : restored.step
         self.micState = restored.micGranted ? .granted : .notDetermined
         self.speechState = restored.speechGranted ? .granted : .notDetermined
         self.screenRecordingGranted = screenRecording.isGranted()
+        self.addressInput = conductor.serverAddress
     }
 
-    // MARK: Step 1 — sign in (hard gate)
+    // MARK: Step 1 — connect Conductor (hard gate)
 
-    public func signIn() async {
-        guard !isSigningIn else { return }
-        isSigningIn = true
-        signInError = nil
-        await auth.signIn()
-        isSigningIn = false
-
-        if auth.state == .signedIn {
-            advance(to: .permissions)
-        } else {
-            // Prefer the controller's cause-specific message (backend auth
-            // rejection vs network vs cancelled login) over the generic one.
-            signInError = auth.lastSignInErrorMessage ?? "Sign-in didn't complete. Please try again."
+    public func connectConductor() async {
+        guard await conductor.setServerAddress(addressInput) else { return }
+        await conductor.connect()
+        if step == .conductorConnect, conductor.state == .connected {
+            advance(to: .conductorPick)
         }
     }
 
-    /// Called when the window appears with a cached session already signed
-    /// in (e.g. relaunch mid-wizard): skips the sign-in gate without user
-    /// action, but never skips any later gate.
-    public func noteAlreadySignedIn() {
-        guard step == .signIn, auth.state == .signedIn else { return }
+    /// Skips whatever an earlier run already satisfied, when the window
+    /// appears.
+    public func resumeIfSatisfied() {
+        if step == .conductorConnect, conductor.state == .connected {
+            advance(to: .conductorPick)
+        }
+        if step == .conductorPick, !conductor.targets.isEmpty {
+            advance(to: .permissions)
+        }
+    }
+
+    // MARK: Step 2 — pick a Conductor chat (hard gate)
+
+    public func addConductor() async {
+        if await conductor.addTarget(fromLink: chatLinkInput) {
+            chatLinkInput = ""
+        }
+    }
+
+    public func continueFromPick() {
+        guard step == .conductorPick, !conductor.targets.isEmpty else { return }
         advance(to: .permissions)
     }
 
-    // MARK: Step 2 — combined permissions (never blocks)
+    /// Where the test capture will land.
+    public var conductorName: String { conductor.defaultTarget?.name ?? "your Conductor" }
+
+    // MARK: Step 3 — combined permissions (never blocks)
 
     public func refreshPermissionStatuses() {
         micState = permissions.micStatus()
@@ -253,10 +262,10 @@ public final class OnboardingViewModel: ObservableObject {
 
     /// Continue is ALWAYS allowed from the permission screen — denied
     /// permissions degrade (type-only capture) but never block (PRD F5.1 /
-    /// plan U10: wizard never hard-blocks except sign-in and API key).
+    /// plan U10: wizard never hard-blocks except the Conductor steps).
     public func continueFromPermissions() {
         persistPermissionGrants()
-        advance(to: .apiKey)
+        advance(to: .testCapture)
     }
 
     private func persistPermissionGrants() {
@@ -264,105 +273,7 @@ public final class OnboardingViewModel: ObservableObject {
         state.speechGranted = speechState == .granted
     }
 
-    // MARK: Step 3 — API key (hard gate, inline validation)
-
-    public func submitApiKey() async {
-        let key = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            apiKeyError = "Paste your Conductor API key to continue."
-            return
-        }
-        guard !isValidatingKey else { return }
-        isValidatingKey = true
-        apiKeyError = nil
-        connectedEnvironment = nil
-        defer { isValidatingKey = false }
-
-        let result: OrgAddKeyResult
-        do {
-            // Multi-org plan: onboarding's first key becomes a labeled org
-            // row via `orgs:addKey` (still one atomic probe-then-store call,
-            // same rejected-key-changes-nothing guarantee as the old
-            // `conductorSetAndValidateKey` shim it replaces here).
-            let label = apiKeyLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-            result = try await convex.orgAddKey(label: label.isEmpty ? "Default" : label, key: key)
-        } catch {
-            apiKeyError = "Couldn't reach Conductor. Check your connection and try again."
-            return
-        }
-
-        guard result.ok else {
-            apiKeyError = result.error ?? "Conductor didn't accept that key. Check that you copied the whole key."
-            return
-        }
-
-        if result.environment == .staging {
-            connectedEnvironment = .staging
-        }
-
-        await loadProjectsAndAdvance()
-    }
-
-    /// Restores the environment-specific dashboard link when onboarding is
-    /// resumed on the key step after a key was already committed. This is a
-    /// best-effort display fetch: key entry remains available if it fails.
-    public func loadStoredKeyEnvironment() async {
-        guard connectedEnvironment == nil, apiKeyInput.isEmpty else { return }
-        guard let snapshot = try? await convex.settingsGet(), snapshot.hasKey else { return }
-        connectedEnvironment = snapshot.environment
-    }
-
-    /// Step 4 per PRD F5.1: exactly one project → auto-select it with NO
-    /// step shown; otherwise show the picker step.
-    private func loadProjectsAndAdvance() async {
-        let list = await firstProjectsYield()
-        projects = list
-
-        if list.count == 1, let only = list.first {
-            selectedProjectId = only.id
-            try? await convex.settingsUpdate(SettingsPatch(defaultProjectId: .set(only.id)))
-            advance(to: .testCapture)
-        } else {
-            // Pre-select the first project so Continue is always available
-            // (the picker is a choice, never a dead end).
-            if selectedProjectId == nil { selectedProjectId = list.first?.id }
-            advance(to: .projectSelection)
-        }
-    }
-
-    /// Takes the first yield of the `projects.list` subscription, bounded
-    /// so a dead subscription can't hang the wizard.
-    private func firstProjectsYield(timeout: TimeInterval = 10) async -> [Project] {
-        await withTaskGroup(of: [Project]?.self) { group in
-            group.addTask { [convex] in
-                for await list in convex.projectsList() {
-                    return list
-                }
-                return nil
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first ?? []
-        }
-    }
-
-    // MARK: Step 4 — project picker (only when >1 or 0 projects)
-
-    public func confirmProjectSelection() async {
-        if let selectedProjectId {
-            try? await convex.settingsUpdate(SettingsPatch(defaultProjectId: .set(selectedProjectId)))
-        }
-        // Zero-project accounts may continue without a default (never
-        // hard-block outside sign-in and API key); the capture panel's
-        // picker will surface projects once they exist.
-        advance(to: .testCapture)
-    }
-
-    // MARK: Step 5 — guided test capture
+    // MARK: Step 4 — guided test capture
 
     /// The current hotkey, rendered on the test-capture screen ("Your
     /// hotkey is ⌥⇧W — change").
@@ -378,14 +289,14 @@ public final class OnboardingViewModel: ObservableObject {
     /// test capture unlocks the screenshot upsell (PRD F5.1 step 6 — after,
     /// not before).
     public func noteTestCaptureSubmitted() {
-        guard !state.testCaptureCompleted else { return }
+        // A migrated wizard may already have the flag set from the old flow.
         state.testCaptureCompleted = true
         if step == .testCapture {
             advance(to: .screenRecordingUpsell)
         }
     }
 
-    // MARK: Step 6 — screen-recording upsell (non-blocking)
+    // MARK: Step 5 — screen-recording upsell (non-blocking)
 
     public func refreshScreenRecordingStatus() {
         screenRecordingGranted = screenRecording.isGranted()
@@ -446,16 +357,16 @@ struct OnboardingView: View {
     @ObservedObject var viewModel: OnboardingViewModel
 
     var body: some View {
-        Group {
+        // The stack keeps `onAppear` to the window appearing, not each step.
+        VStack(spacing: 0) {
             switch viewModel.step {
-            case .signIn:
-                signInStep
+            // The legacy cases are migrated away on load.
+            case .conductorConnect, .signIn, .apiKey, .projectSelection:
+                ConductorConnectStep(viewModel: viewModel, conductor: viewModel.conductor)
+            case .conductorPick:
+                ConductorPickStep(viewModel: viewModel, conductor: viewModel.conductor)
             case .permissions:
                 PermissionStepView(viewModel: viewModel)
-            case .apiKey:
-                apiKeyStep
-            case .projectSelection:
-                projectStep
             case .testCapture:
                 testCaptureStep
             case .screenRecordingUpsell:
@@ -465,147 +376,7 @@ struct OnboardingView: View {
             }
         }
         .frame(width: 480, height: 420)
-        .onAppear { viewModel.noteAlreadySignedIn() }
-    }
-
-    private var signInStep: some View {
-        VStack(spacing: 16) {
-            Spacer()
-            Image(systemName: "sparkles")
-                .font(.system(size: 40))
-            Text("Welcome to Whistle")
-                .font(.title.bold())
-            Text("A quick little app to signal Conductor to get to work on something")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 32)
-            if let error = viewModel.signInError {
-                Text(error).foregroundStyle(.red).font(.callout)
-            }
-            if viewModel.usesDevSignIn {
-                // No Auth0 tenant configured in this build (placeholder
-                // xcconfig values) — offer the local dev fallback instead
-                // of a Sign In button that would fail with a network error.
-                Text("Auth0 isn't configured in this build, so real sign-in is unavailable. You can continue with a local dev session instead.")
-                    .multilineTextAlignment(.center)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 32)
-                Button {
-                    Task { await viewModel.signIn() }
-                } label: {
-                    if viewModel.isSigningIn {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Continue with local dev sign-in")
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(viewModel.isSigningIn)
-            } else {
-                Button {
-                    Task { await viewModel.signIn() }
-                } label: {
-                    if viewModel.isSigningIn {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Sign In")
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(viewModel.isSigningIn)
-            }
-            Spacer()
-        }
-        .padding(24)
-    }
-
-    private var apiKeyStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Connect Conductor")
-                .font(.title2.bold())
-            Text("Whistle sends each capture to a Conductor workspace. Paste your API key — it's stored server-side and never leaves the backend.")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Link(
-                "Get your key at \(ConductorDashboardLink.apiKeysLabel(environment: viewModel.connectedEnvironment))",
-                destination: ConductorDashboardLink.apiKeysURL(environment: viewModel.connectedEnvironment)
-            )
-            .font(.callout)
-
-            TextField("Label", text: $viewModel.apiKeyLabel, prompt: Text("Default"))
-                .textFieldStyle(.roundedBorder)
-
-            SecureField("Conductor API key", text: $viewModel.apiKeyInput)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit { Task { await viewModel.submitApiKey() } }
-
-            if let error = viewModel.apiKeyError {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-                    .font(.callout)
-            }
-
-            if viewModel.connectedEnvironment == .staging {
-                Label("Connected to Conductor staging.", systemImage: "checkmark.circle")
-                    .foregroundStyle(.secondary)
-                    .font(.callout)
-            }
-
-            Spacer()
-
-            HStack {
-                Spacer()
-                Button {
-                    Task { await viewModel.submitApiKey() }
-                } label: {
-                    if viewModel.isValidatingKey {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Validate & Continue")
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(viewModel.isValidatingKey)
-            }
-        }
-        .padding(24)
-        .task { await viewModel.loadStoredKeyEnvironment() }
-    }
-
-    private var projectStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Default project")
-                .font(.title2.bold())
-            Text("New captures go to this Conductor project unless you pick another in the capture panel.")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            stagingConnectionNotice
-
-            if viewModel.projects.isEmpty {
-                Text("No projects found on this account yet — you can set a default later in Settings.")
-                    .foregroundStyle(.secondary)
-            } else {
-                Picker("Project", selection: $viewModel.selectedProjectId) {
-                    ForEach(viewModel.projects) { project in
-                        Text(project.name).tag(Optional(project.id))
-                    }
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            }
-
-            Spacer()
-
-            HStack {
-                Spacer()
-                Button("Continue") {
-                    Task { await viewModel.confirmProjectSelection() }
-                }
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(24)
+        .onAppear { viewModel.resumeIfSatisfied() }
     }
 
     private var testCaptureStep: some View {
@@ -615,11 +386,10 @@ struct OnboardingView: View {
                 .font(.system(size: 40))
             Text("Try a capture")
                 .font(.title2.bold())
-            Text("Speak or type a quick idea, then press ⏎. That's the whole workflow.")
+            Text("Speak or type a quick idea, then press ⏎. It lands in \(viewModel.conductorName)'s chat.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 24)
-            stagingConnectionNotice
 
             Button("Start test capture") {
                 viewModel.startTestCapture()
@@ -630,22 +400,13 @@ struct OnboardingView: View {
             HStack(spacing: 4) {
                 Text("Your hotkey is \(viewModel.hotkeyDescription) —")
                     .foregroundStyle(.secondary)
-                Button("change") { viewModel.onOpenSettings() }
+                Button("change") { viewModel.onOpenSettings(.general) }
                     .buttonStyle(.link)
             }
             .font(.callout)
             Spacer()
         }
         .padding(24)
-    }
-
-    @ViewBuilder
-    private var stagingConnectionNotice: some View {
-        if viewModel.connectedEnvironment == .staging {
-            Label("Connected to Conductor staging.", systemImage: "checkmark.circle")
-                .foregroundStyle(.secondary)
-                .font(.callout)
-        }
     }
 
     private var upsellStep: some View {
@@ -657,6 +418,12 @@ struct OnboardingView: View {
                 .font(.title2.bold())
             Text("Whistle can grab what's on screen at the instant you capture, so the agent sees what you saw. Requires the Screen Recording permission — you can always skip this.")
                 .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 24)
+
+            Text("Screenshots are attached to cloud planning captures. Conductors receive text only.")
+                .multilineTextAlignment(.center)
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 24)
 
@@ -702,6 +469,11 @@ struct OnboardingView: View {
                 .font(.title2.bold())
             Text("Hit \(viewModel.hotkeyDescription) any time an idea strikes.")
                 .foregroundStyle(.secondary)
+            Button("Also create cloud planning workspaces — set up in Settings") {
+                viewModel.onOpenSettings(.account)
+            }
+            .buttonStyle(.link)
+            .font(.callout)
             Spacer()
         }
         .padding(24)
@@ -716,12 +488,13 @@ public final class OnboardingWindowController: NSObject, NSWindowDelegate {
     var isWindowVisible: Bool { window?.isVisible == true }
     public let viewModel: OnboardingViewModel
 
-    public init(viewModel: OnboardingViewModel) {
+    init(viewModel: OnboardingViewModel) {
         self.viewModel = viewModel
         super.init()
         viewModel.onCompleted = { [weak self] in
-            // Give the "You're all set" screen a beat, then close.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            // Leave "You're all set" (and its Settings link) up long enough
+            // to click, then close.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
                 self?.close()
             }
         }

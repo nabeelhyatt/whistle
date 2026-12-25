@@ -115,6 +115,8 @@ targets:
       - sdk: ScreenCaptureKit.framework
       - sdk: Speech.framework
       - sdk: AVFoundation.framework
+      # Loopback listener for Conductor sign-in (LoopbackBrowserFlow).
+      - sdk: Network.framework
 
   WhistleTests:
     type: bundle.unit-test

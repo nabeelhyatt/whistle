@@ -11,7 +11,7 @@
 // destination project, submit) live together on a departure-board rail
 // at the panel's foot. All prior behavior is preserved -- focus states,
 // `.onExitCommand`, `canSubmit` gating, remove-screenshot, and
-// `ProjectPicker`'s selection/persistence flow are unchanged, only their
+// the destination picker's selection/persistence flow are unchanged, only their
 // presentation moved.
 
 import AppKit
@@ -26,6 +26,8 @@ struct CaptureView: View {
     var onHistory: () -> Void
     var onSettings: () -> Void
     var onSignIn: () -> Void
+    var onConductorNoticeAction: () -> Void
+    var onConnectConductor: () -> Void
 
     @FocusState private var transcriptFieldFocused: Bool
     @FocusState private var projectPickerFocused: Bool
@@ -44,6 +46,9 @@ struct CaptureView: View {
                 }
                 if let notice = viewModel.submissionAuthNotice {
                     authenticationNotice(notice)
+                }
+                if let notice = viewModel.conductorNotice {
+                    conductorNotice(notice)
                 }
 
                 inputCard
@@ -181,6 +186,21 @@ struct CaptureView: View {
         .foregroundStyle(PanelTheme.placeholderInk)
     }
 
+    private func conductorNotice(_ notice: ConductorSendFailure) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+            Text(notice.message)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(notice.actionTitle, action: onConductorNoticeAction)
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+        }
+        .font(.caption)
+        .foregroundStyle(PanelTheme.placeholderInk)
+    }
+
     private func openSystemSettingsPane(_ pane: String) {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
         NSWorkspace.shared.open(url)
@@ -193,6 +213,11 @@ struct CaptureView: View {
             transcriptEditor
             notesEditor
             captureBoxesRow
+            if case .conductor = viewModel.selectedDestination, viewModel.screenshotData != nil {
+                Text("Screenshot isn't sent to Conductors")
+                    .font(.system(size: 10))
+                    .foregroundStyle(PanelTheme.placeholderInk)
+            }
         }
         .padding(9)
         .background(Color.white.opacity(0.03))
@@ -320,14 +345,13 @@ struct CaptureView: View {
 
             Spacer(minLength: 8)
 
-            ProjectPicker(
+            DestinationPicker(
+                conductors: viewModel.conductorTargets,
                 projects: viewModel.projects,
-                selectedProjectId: Binding(
-                    get: { viewModel.selectedProjectId },
-                    set: { if let id = $0 { viewModel.selectProject(id) } }
-                ),
-                isFocused: $projectPickerFocused,
-                style: .rail
+                selection: viewModel.selectedDestination,
+                onSelect: { viewModel.selectDestination($0) },
+                onConnectConductor: onConnectConductor,
+                isFocused: $projectPickerFocused
             )
 
             Spacer(minLength: 8)
@@ -364,10 +388,10 @@ struct CaptureView: View {
         Button {
             onSubmit()
         } label: {
-            Label("Submit", systemImage: "tram.fill")
+            Label(viewModel.isSendingToConductor ? "Sending…" : "Submit", systemImage: "tram.fill")
         }
         .keyboardShortcut(.return, modifiers: [])
-        .disabled(!viewModel.canSubmit)
+        .disabled(!viewModel.canSubmit || viewModel.isSendingToConductor)
         .buttonStyle(SubmitButtonStyle())
     }
 }

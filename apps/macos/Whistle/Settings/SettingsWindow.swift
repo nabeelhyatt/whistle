@@ -25,6 +25,7 @@ import WhistleCore
 /// notification route (TECH-SPEC §4.4) lands on `.apiKey` specifically.
 public enum SettingsSection: String, CaseIterable, Identifiable {
     case general = "General"
+    case conductor = "Conductor"
     case apiKey = "API Key"
     case template = "Template"
     case account = "Account"
@@ -115,7 +116,13 @@ public final class SettingsViewModel: ObservableObject {
         projectsTask?.cancel()
     }
 
+    /// Cloud planning settings live behind sign-in; signed out is a normal
+    /// state for a Conductor-only user, not a load error.
     public func load() async {
+        guard auth.state == .signedIn else {
+            loadError = nil
+            return
+        }
         do {
             let snapshot = try await convex.settingsGet()
             agent = snapshot.agent
@@ -363,6 +370,7 @@ public final class SettingsViewModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var viewModel: SettingsViewModel
+    let conductor: ConductorController
     @Binding var selectedSection: SettingsSection
 
     var body: some View {
@@ -370,6 +378,9 @@ struct SettingsView: View {
             generalTab
                 .tabItem { Label("General", systemImage: "gearshape") }
                 .tag(SettingsSection.general)
+            ConductorSettingsTab(conductor: conductor)
+                .tabItem { Label("Conductor", systemImage: "point.3.connected.trianglepath.dotted") }
+                .tag(SettingsSection.conductor)
             apiKeyTab
                 .tabItem { Label("API Key", systemImage: "key") }
                 .tag(SettingsSection.apiKey)
@@ -382,6 +393,17 @@ struct SettingsView: View {
         }
         .frame(width: 560, height: 520)
         .task { await viewModel.load() }
+        .onChange(of: viewModel.authState) { _, state in
+            guard state == .signedIn else { return }
+            Task { await viewModel.load() }
+        }
+    }
+
+    private var isSignedIn: Bool { viewModel.authState == .signedIn }
+
+    private var signedOutNote: some View {
+        Text("Sign in under Account to set up cloud planning.")
+            .foregroundStyle(.secondary)
     }
 
     private var generalTab: some View {
@@ -392,6 +414,9 @@ struct SettingsView: View {
                 KeyboardShortcuts.Recorder("Capture hotkey:", name: .triggerCapture)
             }
 
+            if !isSignedIn {
+                Section("Cloud planning") { signedOutNote }
+            } else {
             Section {
                 Picker("Default project:", selection: Binding(
                     get: { viewModel.defaultProjectId },
@@ -419,6 +444,7 @@ struct SettingsView: View {
                     get: { viewModel.screenshotsEnabled },
                     set: { newValue in Task { await viewModel.saveScreenshotsEnabled(newValue) } }
                 ))
+            }
             }
 
             if let error = viewModel.loadError {
@@ -459,6 +485,9 @@ struct SettingsView: View {
 
     private var apiKeyTab: some View {
         Form {
+            if !isSignedIn {
+                signedOutNote
+            } else {
             Section("Conductor organizations") {
                 if viewModel.orgKeys.isEmpty {
                     Text("No organization keys on file.")
@@ -530,15 +559,21 @@ struct SettingsView: View {
                     }
                 }
             }
+            }
         }
         .formStyle(.grouped)
         .padding(12)
     }
 
+    @ViewBuilder
     private var templateTab: some View {
-        ScrollView {
-            TemplateEditorView(viewModel: viewModel.templateEditor)
-                .padding(16)
+        if isSignedIn {
+            ScrollView {
+                TemplateEditorView(viewModel: viewModel.templateEditor)
+                    .padding(16)
+            }
+        } else {
+            signedOutNote
         }
     }
 
@@ -673,14 +708,18 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private struct RoutedSettingsView: View {
         @ObservedObject var holder: SectionHolder
         @ObservedObject var viewModel: SettingsViewModel
+        let conductor: ConductorController
 
         var body: some View {
-            SettingsView(viewModel: viewModel, selectedSection: $holder.section)
+            SettingsView(viewModel: viewModel, conductor: conductor, selectedSection: $holder.section)
         }
     }
 
-    public init(viewModel: SettingsViewModel) {
+    private let conductor: ConductorController
+
+    init(viewModel: SettingsViewModel, conductor: ConductorController) {
         self.viewModel = viewModel
+        self.conductor = conductor
         super.init()
     }
 
@@ -694,7 +733,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
 
         let hosting = NSHostingView(
-            rootView: RoutedSettingsView(holder: sectionHolder, viewModel: viewModel)
+            rootView: RoutedSettingsView(holder: sectionHolder, viewModel: viewModel, conductor: conductor)
         )
         let newWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 520),
