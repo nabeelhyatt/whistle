@@ -50,6 +50,10 @@ public struct OnboardingState: Codable, Equatable, Sendable {
     public var completed: Bool
     /// `nil` in state saved by the sign-in-first wizard.
     public var flowVersion: Int?
+    /// Set when a user who finished the older wizard is brought back for the
+    /// Conductor setup only: connect -> pick -> test capture -> done, with a
+    /// "Not now" escape. `nil` in older state.
+    public var conductorSetupOnly: Bool?
 
     public static let currentFlowVersion = 2
 
@@ -59,7 +63,8 @@ public struct OnboardingState: Codable, Equatable, Sendable {
         speechGranted: Bool = false,
         testCaptureCompleted: Bool = false,
         completed: Bool = false,
-        flowVersion: Int? = OnboardingState.currentFlowVersion
+        flowVersion: Int? = OnboardingState.currentFlowVersion,
+        conductorSetupOnly: Bool? = nil
     ) {
         self.step = step
         self.micGranted = micGranted
@@ -67,15 +72,22 @@ public struct OnboardingState: Codable, Equatable, Sendable {
         self.testCaptureCompleted = testCaptureCompleted
         self.completed = completed
         self.flowVersion = flowVersion
+        self.conductorSetupOnly = conductorSetupOnly
     }
 
-    /// Restarts an unfinished older wizard at the new first step, keeping
-    /// permission grants. Finished users are left alone.
+    /// Moves state saved by the older (sign-in-first) wizard onto this flow.
+    /// Unfinished: restart at the new first step, keeping permission grants.
+    /// Finished: reopen once for the Conductor setup only -- otherwise people
+    /// who already onboarded would never see it.
     public func migrated() -> OnboardingState {
-        guard !completed, flowVersion != Self.currentFlowVersion else { return self }
+        guard flowVersion != Self.currentFlowVersion else { return self }
         var state = self
         state.step = .conductorConnect
         state.flowVersion = Self.currentFlowVersion
+        if completed {
+            state.completed = false
+            state.conductorSetupOnly = true
+        }
         return state
     }
 }
@@ -147,6 +159,10 @@ public final class OnboardingViewModel: ObservableObject {
     /// the wizard on first run only).
     public var isCompleted: Bool { state.completed }
 
+    /// A returning user seeing only the Conductor setup (see
+    /// `OnboardingState.conductorSetupOnly`).
+    public var isConductorSetupOnly: Bool { state.conductorSetupOnly == true }
+
     /// Whether the test capture has been submitted at least once — gates
     /// the screenshot upsell (PRD F5.1 step 6: AFTER first successful test
     /// capture, not before).
@@ -216,7 +232,7 @@ public final class OnboardingViewModel: ObservableObject {
             advance(to: .conductorPick)
         }
         if step == .conductorPick, !conductor.targets.isEmpty {
-            advance(to: .permissions)
+            advance(to: isConductorSetupOnly ? .testCapture : .permissions)
         }
     }
 
@@ -230,7 +246,14 @@ public final class OnboardingViewModel: ObservableObject {
 
     public func continueFromPick() {
         guard step == .conductorPick, !conductor.targets.isEmpty else { return }
-        advance(to: .permissions)
+        advance(to: isConductorSetupOnly ? .testCapture : .permissions)
+    }
+
+    /// "Not now" for a returning user: they already use Whistle, so the
+    /// Conductor setup must never trap them. Settings -> Conductor stays.
+    public func skipConductorSetup() {
+        guard isConductorSetupOnly else { return }
+        complete()
     }
 
     /// Where the test capture will land.
@@ -292,7 +315,11 @@ public final class OnboardingViewModel: ObservableObject {
         // A migrated wizard may already have the flag set from the old flow.
         state.testCaptureCompleted = true
         if step == .testCapture {
-            advance(to: .screenRecordingUpsell)
+            if isConductorSetupOnly {
+                complete()
+            } else {
+                advance(to: .screenRecordingUpsell)
+            }
         }
     }
 

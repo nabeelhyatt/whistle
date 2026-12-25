@@ -102,7 +102,10 @@ the box when you've personally observed the expected outcome.
 - [ ] **Action:** Upgrade over an install that stopped partway through the
   old sign-in-first wizard, then one that had finished it.
   **Expected outcome:** the unfinished one restarts at "Connect Whistle to
-  Conductor" with permission grants kept; the finished one shows no wizard.
+  Conductor" with permission grants kept. The finished one reopens once for
+  the Conductor setup only (connect → add a chat → test capture → done, no
+  permission or screenshot screens), with a "Not now" button that closes it
+  for good; Settings → Conductor still works afterwards.
 - [ ] **Action:** Grant screen-recording via the post-first-capture
   upsell, which forces an app relaunch.
   **Expected outcome:** onboarding-completion state and wizard progress

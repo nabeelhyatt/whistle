@@ -380,7 +380,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let conductorController, let capturePanelController else { return }
 
         let stateStore = UserDefaultsOnboardingStateStore()
-        guard !stateStore.load().completed else { return }
+        // Migrate before deciding: users who finished the older wizard are
+        // brought back once for the Conductor setup.
+        guard !stateStore.load().migrated().completed else { return }
 
         let viewModel = OnboardingViewModel(
             conductor: conductorController,

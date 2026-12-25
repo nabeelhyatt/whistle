@@ -435,15 +435,51 @@ final class OnboardingGatingTests: XCTestCase {
         XCTAssertEqual(wizard.viewModel.step, .screenRecordingUpsell)
     }
 
-    func testLegacyCompletedStateStaysCompleted() throws {
+    func testLegacyCompletedStateReopensForConductorSetupOnly() async throws {
         let json = #"{"step":"done","micGranted":true,"speechGranted":true,"testCaptureCompleted":true,"completed":true}"#
         let legacy = try JSONDecoder().decode(OnboardingState.self, from: Data(json.utf8))
         let store = InMemoryOnboardingStateStore(initial: legacy)
 
         let wizard = OnboardingTestSupport.makeWizard(stateStore: store)
 
+        XCTAssertFalse(wizard.viewModel.isCompleted)
+        XCTAssertTrue(wizard.viewModel.isConductorSetupOnly)
+        XCTAssertEqual(wizard.viewModel.step, .conductorConnect)
+        XCTAssertEqual(wizard.viewModel.micState, .granted)
+
+        // connect -> pick -> straight to the test capture (no permissions),
+        // and the test capture finishes the wizard (no screenshot upsell).
+        await OnboardingTestSupport.connect(wizard.viewModel)
+        wizard.viewModel.chatLinkInput = "conductor://workspace?id=ws-1&session=sess-1"
+        await wizard.viewModel.addConductor()
+        wizard.viewModel.continueFromPick()
+        XCTAssertEqual(wizard.viewModel.step, .testCapture)
+
+        wizard.viewModel.noteTestCaptureSubmitted()
         XCTAssertEqual(wizard.viewModel.step, .done)
-        XCTAssertTrue(wizard.viewModel.isCompleted)
+        XCTAssertTrue(store.load().completed)
+    }
+
+    func testReturningUserCanSkipConductorSetup() throws {
+        let json = #"{"step":"done","micGranted":true,"speechGranted":true,"testCaptureCompleted":true,"completed":true}"#
+        let store = InMemoryOnboardingStateStore(initial: try JSONDecoder().decode(OnboardingState.self, from: Data(json.utf8)))
+        let wizard = OnboardingTestSupport.makeWizard(stateStore: store)
+
+        wizard.viewModel.skipConductorSetup()
+
+        XCTAssertEqual(wizard.viewModel.step, .done)
+        XCTAssertTrue(store.load().completed)
+        // Finished on the current flow: never reopened again.
+        XCTAssertTrue(store.load().migrated().completed)
+    }
+
+    func testNewUserCannotSkipConductorSetup() {
+        let wizard = OnboardingTestSupport.makeWizard()
+
+        wizard.viewModel.skipConductorSetup()
+
+        XCTAssertEqual(wizard.viewModel.step, .conductorConnect)
+        XCTAssertFalse(wizard.viewModel.isCompleted)
     }
 
     // MARK: Resume

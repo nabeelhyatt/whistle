@@ -66,6 +66,9 @@ struct ConductorConnectStep: View {
                     Spacer()
                     Button("Cancel") { conductor.cancelConnect() }
                 } else {
+                    if viewModel.isConductorSetupOnly {
+                        Button("Not now") { viewModel.skipConductorSetup() }
+                    }
                     Spacer()
                     Button("Connect") { Task { await viewModel.connectConductor() } }
                         .keyboardShortcut(.defaultAction)
