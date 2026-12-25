@@ -375,4 +375,16 @@ final class CaptureStoreTests: XCTestCase {
         let afterSave = await iterator.next()
         XCTAssertEqual(afterSave, projects)
     }
+
+    func testLastUsedDestinationRoundTripsThroughAppState() throws {
+        let (store, tempDir) = try TestSupport.makeStore()
+        self.tempDir = tempDir
+
+        XCTAssertNil(try store.lastUsedDestination())
+        try store.setLastUsedDestination(.conductor(sessionId: "s1"))
+        XCTAssertEqual(try store.lastUsedDestination(), .conductor(sessionId: "s1"))
+        try store.setLastUsedDestination(.project(id: "p1"))
+        XCTAssertEqual(try store.lastUsedDestination(), .project(id: "p1"))
+        XCTAssertNil(try store.lastUsedProjectId())
+    }
 }

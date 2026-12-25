@@ -300,3 +300,173 @@ enum TestSupport {
         )
     }
 }
+
+// MARK: - FakeMCPHTTPTransport
+
+/// Scripted `MCPHTTPTransport`, keyed by URL plus JSON-RPC method (`nil` for
+/// plain HTTP such as metadata and token requests). Replies for a key are
+/// consumed in order; the last one repeats. Unscripted requests get a 404.
+final class FakeMCPHTTPTransport: MCPHTTPTransport, @unchecked Sendable {
+    struct Reply: Sendable {
+        var status = 200
+        var headers: [String: String] = [:]
+        var body = ""
+        var error: URLError.Code?
+        /// Wraps `body` as the JSON-RPC result for the request's id.
+        var isRPCResult = false
+        var asSSE = false
+        var gate: TestGate?
+
+        static func json(_ body: String, status: Int = 200) -> Reply {
+            Reply(status: status, headers: ["Content-Type": "application/json"], body: body)
+        }
+
+        static func result(_ result: String, headers: [String: String] = [:], sse: Bool = false) -> Reply {
+            var reply = Reply(headers: headers, body: result, isRPCResult: true, asSSE: sse)
+            reply.headers["Content-Type"] = sse ? "text/event-stream" : "application/json"
+            return reply
+        }
+
+        static func status(_ status: Int, headers: [String: String] = [:]) -> Reply {
+            Reply(status: status, headers: headers)
+        }
+
+        static func failure(_ code: URLError.Code) -> Reply {
+            Reply(error: code)
+        }
+    }
+
+    private let lock = NSLock()
+    private var scripts: [String: [Reply]] = [:]
+    private var recorded: [URLRequest] = []
+    private var waiters: [(key: String, count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    private static func key(_ url: String, _ method: String?) -> String {
+        "\(url) \(method ?? "")"
+    }
+
+    static func rpcBody(of request: URLRequest) -> JSONValue? {
+        guard let body = request.httpBody,
+              let value = try? JSONDecoder().decode(JSONValue.self, from: body),
+              value["jsonrpc"] != nil
+        else { return nil }
+        return value
+    }
+
+    func script(_ url: String, _ method: String? = nil, _ replies: Reply...) {
+        lock.lock()
+        defer { lock.unlock() }
+        scripts[Self.key(url, method)] = replies
+    }
+
+    var requests: [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func requests(to url: String, _ method: String? = nil) -> [URLRequest] {
+        requests.filter { matches($0, Self.key(url, method)) }
+    }
+
+    /// Suspends until `count` requests for the key have been received.
+    func waitForRequestCount(_ count: Int, to url: String, _ method: String? = nil) async {
+        let key = Self.key(url, method)
+        await withCheckedContinuation { continuation in
+            register(key, count, continuation)
+        }
+    }
+
+    private func register(_ key: String, _ count: Int, _ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        if recorded.filter({ matches($0, key) }).count >= count {
+            lock.unlock()
+            continuation.resume()
+        } else {
+            waiters.append((key, count, continuation))
+            lock.unlock()
+        }
+    }
+
+    private func matches(_ request: URLRequest, _ key: String) -> Bool {
+        Self.key(request.url!.absoluteString, Self.rpcBody(of: request)?["method"]?.stringValue) == key
+    }
+
+    private func take(_ request: URLRequest) -> Reply {
+        lock.lock()
+        recorded.append(request)
+        let key = Self.key(request.url!.absoluteString, Self.rpcBody(of: request)?["method"]?.stringValue)
+        var reply: Reply
+        if var queue = scripts[key], !queue.isEmpty {
+            reply = queue.count > 1 ? queue.removeFirst() : queue[0]
+            scripts[key] = queue
+        } else if key.hasSuffix(" notifications/initialized") {
+            reply = .status(202)
+        } else {
+            reply = .status(404)
+        }
+        let ready = waiters.filter { waiter in
+            recorded.filter { matches($0, waiter.key) }.count >= waiter.count
+        }
+        waiters.removeAll { waiter in
+            recorded.filter { matches($0, waiter.key) }.count >= waiter.count
+        }
+        lock.unlock()
+        ready.forEach { $0.continuation.resume() }
+        return reply
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let reply = take(request)
+        await reply.gate?.wait()
+        if let error = reply.error { throw URLError(error) }
+        var body = reply.body
+        if reply.isRPCResult, case let .int(id)? = Self.rpcBody(of: request)?["id"] {
+            body = "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"result\":\(body)}"
+            if reply.asSSE { body = "event: message\ndata: \(body)\n\n" }
+        }
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: reply.headers
+        )!
+        return (Data(body.utf8), response)
+    }
+}
+
+/// A one-shot latch for holding a fake reply until the test is ready.
+actor TestGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func open() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+// MARK: - FakeOAuthBrowserFlow
+
+final class FakeOAuthBrowserFlow: OAuthBrowserFlow, @unchecked Sendable {
+    var redirectURI = URL(string: "http://127.0.0.1:47823/callback")!
+    /// Thrown from `authorize` instead of returning a callback.
+    var authorizeError: Error?
+    private(set) var authorizationURLs: [URL] = []
+    private(set) var cancelCount = 0
+
+    func prepare() async throws -> URL { redirectURI }
+
+    func authorize(_ url: URL) async throws -> URL {
+        authorizationURLs.append(url)
+        if let authorizeError { throw authorizeError }
+        let state = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "state" }?.value ?? ""
+        return URL(string: "\(redirectURI.absoluteString)?code=auth-code&state=\(state)")!
+    }
+
+    func cancel() { cancelCount += 1 }
+}
