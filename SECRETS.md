@@ -167,6 +167,14 @@ allowlist in **Allowed Callback URLs** (and Allowed Logout URLs) is:
 build.conductor.whistle.app://dev-jrm7z08z1lx4u3pg.us.auth0.com/macos/build.conductor.whistle.app/callback
 ```
 
+Debug builds use the bundle id `build.conductor.whistle.app.dev` (see
+`apps/macos/project.yml`), so Whistle sign-in from a Debug build also needs
+this URL in Allowed Callback URLs and Allowed Logout URLs:
+
+```
+build.conductor.whistle.app.dev://dev-jrm7z08z1lx4u3pg.us.auth0.com/macos/build.conductor.whistle.app.dev/callback
+```
+
 The app requests scope `openid profile email offline_access` — the
 `offline_access` scope means a **refresh token** is issued and stored by
 Auth0.swift's `CredentialsManager` in the Keychain, so the Auth0

@@ -378,6 +378,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showOnboardingIfNeeded() {
         guard let conductorController, let capturePanelController else { return }
+        // The test host launches this app on every `xcodebuild test`. Opening
+        // the wizard there would ask for permissions and write the onboarding
+        // state into UserDefaults. Onboarding tests drive OnboardingViewModel
+        // with in-memory stores instead (see AGENTS.md "Testing").
+        guard !Self.isRunningUnderTest else { return }
 
         let stateStore = UserDefaultsOnboardingStateStore()
         // Migrate before deciding: users who finished the older wizard are

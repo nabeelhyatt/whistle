@@ -76,7 +76,8 @@ the box when you've personally observed the expected outcome.
 - [ ] **Action:** Create a fresh macOS user account (or fully reset
   onboarding state — delete the app's UserDefaults domain
   `build.conductor.whistle.app` and any GRDB store under Application
-  Support), install Whistle, and time yourself from first launch through
+  Support; a Debug build uses `build.conductor.whistle.app.dev` instead),
+  install Whistle, and time yourself from first launch through
   a completed test capture appearing in the Conductor's chat.
   **Expected outcome:** under 5 minutes total (PRD activation success
   metric). Record the actual time.
@@ -198,6 +199,13 @@ automated tests run against fakes.
 
 ## Capture & transcription
 
+- [ ] **Action:** With the installed (release) Whistle granted mic and
+  speech access, build and run a Debug build and run `pnpm test:app`, then
+  quit and relaunch the installed Whistle and start a capture.
+  **Expected outcome:** the installed Whistle doesn't ask for the mic or
+  speech recognition again, and its onboarding doesn't reopen. (Debug and
+  test builds use `build.conductor.whistle.app.dev`, so they keep their own
+  grants and settings.)
 - [ ] **Action:** Trigger capture via hotkey (⌥⇧W) and via left-click on
   the menu bar icon, watching Console.app for the `onTimingMeasured` log
   line (`Whistle: capture trigger->interactive took NNNms`,
