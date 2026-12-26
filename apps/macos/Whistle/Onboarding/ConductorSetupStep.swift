@@ -9,10 +9,17 @@ import WhistleCore
 enum ConductorHelp {
     static let setupSteps = [
         "Open Conductor → Settings → Remote control.",
-        "Turn on **Remote control**.",
+        "Turn on **Allow remote control**.",
         "Turn on **Allow other apps to control Conductor over MCP**.",
         "Click **Copy address** and paste it into Whistle.",
     ]
+
+    /// Conductor shows the step 3 setting only when its `local-mcp-apps`
+    /// feature flag is on for the account (checked in Conductor 0.107.2:
+    /// the row renders on the Remote control tab only when that flag is on
+    /// and the workspace is local). Users without the flag can't connect
+    /// Whistle yet, so say that instead of leaving them searching.
+    static let missingSettingHint = "Don't see the setting in step 3? Conductor is still rolling it out, so it may not be turned on for your account yet. It isn't under the MCP or Conductors tabs."
 
     static let chatLinkHint = "In Conductor, copy the link to the chat that should receive captures."
 
@@ -43,6 +50,11 @@ struct ConductorConnectStep: View {
                     Text(LocalizedStringKey(step)).fixedSize(horizontal: false, vertical: true)
                 }
             }
+
+            Text(ConductorHelp.missingSettingHint)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Button("Open Conductor") { ConductorHelp.openConductor() }
 
