@@ -130,7 +130,10 @@ automated tests run against fakes.
   required); the tool list includes `SendSessionMessage` and
   `GetSessions`. Note whether any tool lists Conductors.
 - [ ] **Action:** In the wizard (or Settings → Conductor), paste the
-  address from Conductor's "Copy address" and Connect.
+  address shown under "Allow other apps to control Conductor over MCP"
+  (Conductor → Settings → Remote control) and Connect. That row only
+  appears when Conductor's `local-mcp-apps` feature flag is on for the
+  account; if it's missing, stop here and record that.
   **Expected outcome:** the default browser opens, sign-in completes, the
   tab says Whistle is connected, and Whistle moves on. Whistle appears
   under connected apps in Conductor's settings.

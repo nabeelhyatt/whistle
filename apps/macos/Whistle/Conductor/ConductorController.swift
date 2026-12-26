@@ -344,9 +344,9 @@ final class ConductorController: ObservableObject {
     private static func message(for error: ConductorServerAddress.AddressError) -> String {
         switch error {
         case .empty: return "Paste the address from Conductor's Remote control settings."
-        case .invalidURL: return "That doesn't look like an address. Use “Copy address” in Conductor."
+        case .invalidURL: return "That doesn't look like an address. Copy the address shown under “Allow other apps to control Conductor over MCP” in Conductor’s Remote control settings."
         case .notLoopback: return "Whistle only connects to Conductor on this Mac (127.0.0.1 or localhost)."
-        case .missingPort: return "The address is missing its port. Use “Copy address” in Conductor."
+        case .missingPort: return "The address is missing its port. Copy the full address from Conductor’s Remote control settings."
         }
     }
 }
