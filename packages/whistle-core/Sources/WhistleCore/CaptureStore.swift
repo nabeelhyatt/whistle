@@ -128,7 +128,7 @@ private struct ProjectsSnapshotRow: Codable, FetchableRecord, PersistableRecord 
 
 /// GRDB row for `app_state`: generic key/value for small persisted bits of
 /// app state that belong in WhistleCore (not UserDefaults) so they're
-/// testable and iOS-portable. Currently just `last_used_project_id`.
+/// testable and iOS-portable: the last-used project and destination.
 private struct AppStateRow: Codable, FetchableRecord, PersistableRecord {
     static let databaseTableName = "app_state"
 
@@ -138,6 +138,7 @@ private struct AppStateRow: Codable, FetchableRecord, PersistableRecord {
 
 private enum AppStateKey {
     static let lastUsedProjectId = "last_used_project_id"
+    static let lastUsedDestination = "last_used_destination"
 }
 
 // MARK: - CaptureStore
@@ -434,6 +435,21 @@ public final class CaptureStore: Sendable {
     public func lastUsedProjectId() throws -> String? {
         try dbQueue.read { db in
             try AppStateRow.fetchOne(db, key: AppStateKey.lastUsedProjectId)?.value
+        }
+    }
+
+    // MARK: - app_state (last-used destination)
+
+    public func setLastUsedDestination(_ destination: CaptureDestination) throws {
+        try dbQueue.write { db in
+            try AppStateRow(key: AppStateKey.lastUsedDestination, value: destination.storageValue).save(db)
+        }
+    }
+
+    public func lastUsedDestination() throws -> CaptureDestination? {
+        try dbQueue.read { db in
+            try AppStateRow.fetchOne(db, key: AppStateKey.lastUsedDestination)
+                .flatMap { CaptureDestination(storageValue: $0.value) }
         }
     }
 

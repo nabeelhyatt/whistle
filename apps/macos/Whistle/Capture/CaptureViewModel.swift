@@ -95,6 +95,17 @@ public final class CaptureViewModel: ObservableObject {
     @Published public private(set) var projects: [Project] = []
     @Published public var focusProjectPicker: Bool = false
     @Published public private(set) var submissionAuthNotice: CaptureSubmissionAuthNotice?
+    /// What the picker shows and submit sends to. `selectedProjectId` stays
+    /// the storage for the project case.
+    @Published public private(set) var selectedDestination: CaptureDestination?
+    @Published public private(set) var conductorTargets: [ConductorTarget] = []
+    /// Set by `CapturePanelController` while a Conductor send is in flight.
+    @Published public var isSendingToConductor = false
+    /// Why the last Conductor send didn't happen.
+    @Published var conductorNotice: ConductorSendFailure?
+
+    private var authState: AuthState = .signedIn
+    private var authErrorMessage: String?
 
     /// Bumped every time the panel is shown -- fresh open, a resumed draft
     /// (fix #4b/c), or a refocus while already open -- so `CaptureView` can
@@ -163,6 +174,8 @@ public final class CaptureViewModel: ObservableObject {
     /// itself never touches Convex/actors directly, matching the seam
     /// style of `micPermissionStatus`/`speechPermissionStatus` above.
     private let refreshProjectsIfStale: () -> Void
+    private let conductorTargetsProvider: @MainActor () -> [ConductorTarget]
+    private let defaultConductorTargetId: @MainActor () -> String?
     private let defaultAgent: String
     private let defaultModel: String?
 
@@ -197,6 +210,8 @@ public final class CaptureViewModel: ObservableObject {
         speechPermissionStatus: @escaping @MainActor () -> PermissionState = { SpeechRecognitionPermission.status() },
         requestSpeechPermission: @escaping @MainActor () async -> Bool = { await SpeechRecognitionPermission.request() },
         refreshProjectsIfStale: @escaping () -> Void = {},
+        conductorTargetsProvider: @escaping @MainActor () -> [ConductorTarget] = { [] },
+        defaultConductorTargetId: @escaping @MainActor () -> String? = { nil },
         defaultAgent: String = "claude",
         defaultModel: String? = nil
     ) {
@@ -208,6 +223,8 @@ public final class CaptureViewModel: ObservableObject {
         self.speechPermissionStatus = speechPermissionStatus
         self.requestSpeechPermission = requestSpeechPermission
         self.refreshProjectsIfStale = refreshProjectsIfStale
+        self.conductorTargetsProvider = conductorTargetsProvider
+        self.defaultConductorTargetId = defaultConductorTargetId
         self.defaultAgent = defaultAgent
         self.defaultModel = defaultModel
     }
@@ -234,6 +251,8 @@ public final class CaptureViewModel: ObservableObject {
         screenshotData = preFill?.screenshotData
         focusProjectPicker = preFill?.focusProjectPicker ?? false
         lastServiceText = ""
+        selectedDestination = nil
+        conductorNotice = nil
         // Fix #1b (fresh recheck) + reset-deadlock fix: `isMicDenied`/
         // `isSpeechRecognitionDenied` are (re)computed from the OS fresh
         // here, rather than trusting whatever they last held -- a grant
@@ -267,9 +286,20 @@ public final class CaptureViewModel: ObservableObject {
     public func resumeDraft() {
         captureBeganAt = Date()
         lastServiceText = ""
+        // Saved Conductor chats may have changed while the panel was hidden.
+        reconcileDestination()
         refreshProjectsIfStale()
-        startTranscriptionIfPermitted()
+        // Text being sent is frozen until the send settles.
+        if !isSendingToConductor {
+            startTranscriptionIfPermitted()
+        }
         requestTranscriptFocus()
+    }
+
+    /// Restarts dictation after a failed send left the draft open.
+    func resumeDraftAfterFailedSend() {
+        lastServiceText = ""
+        startTranscriptionIfPermitted()
     }
 
     /// Re-checks mic + speech-recognition authorization fresh from the OS
@@ -318,6 +348,7 @@ public final class CaptureViewModel: ObservableObject {
         needsFreshScreenshotOnNextOpen = true
         lastServiceText = ""
         clientId = UUID().uuidString
+        conductorNotice = nil
         stopTranscription()
         startTranscriptionIfPermitted()
     }
@@ -620,12 +651,14 @@ public final class CaptureViewModel: ObservableObject {
     /// the last-used project, falling back to the first.
     private func applyProjectsUpdate(_ updated: [Project]) {
         projects = updated
-        guard selectedProjectId == nil || !updated.contains(where: { $0.id == selectedProjectId }) else { return }
-        if let lastUsed = try? store.lastUsedProjectId(), updated.contains(where: { $0.id == lastUsed }) {
-            selectedProjectId = lastUsed
-        } else {
-            selectedProjectId = updated.first?.id
+        if selectedProjectId == nil || !updated.contains(where: { $0.id == selectedProjectId }) {
+            if let lastUsed = try? store.lastUsedProjectId(), updated.contains(where: { $0.id == lastUsed }) {
+                selectedProjectId = lastUsed
+            } else {
+                selectedProjectId = updated.first?.id
+            }
         }
+        reconcileDestination()
     }
 
     /// Called by the UI whenever the user changes the project picker
@@ -634,6 +667,51 @@ public final class CaptureViewModel: ObservableObject {
     public func selectProject(_ projectId: String) {
         selectedProjectId = projectId
         try? store.setLastUsedProjectId(projectId)
+        setDestination(.project(id: projectId))
+        try? store.setLastUsedDestination(.project(id: projectId))
+    }
+
+    // MARK: - Destination
+
+    public func selectDestination(_ destination: CaptureDestination) {
+        switch destination {
+        case let .project(id):
+            selectProject(id)
+        case .conductor:
+            setDestination(destination)
+            try? store.setLastUsedDestination(destination)
+        }
+    }
+
+    private func isAvailable(_ destination: CaptureDestination) -> Bool {
+        switch destination {
+        case let .project(id): return projects.contains { $0.id == id }
+        case let .conductor(sessionId): return conductorTargets.contains { $0.id == sessionId }
+        }
+    }
+
+    /// Keeps a still-valid selection; otherwise last used, then the default
+    /// Conductor chat, then the selected project.
+    private func reconcileDestination() {
+        conductorTargets = conductorTargetsProvider()
+        if let selectedDestination, isAvailable(selectedDestination) { return }
+
+        let lastUsed = (try? store.lastUsedDestination()) ?? nil
+        let defaultConductor = defaultConductorTargetId().map { CaptureDestination.conductor(sessionId: $0) }
+        let destination = [lastUsed, defaultConductor].compactMap { $0 }.first(where: isAvailable)
+            ?? selectedProjectId.map { .project(id: $0) }
+            ?? conductorTargets.first.map { .conductor(sessionId: $0.id) }
+        if case let .project(id) = destination {
+            selectedProjectId = id
+        }
+        setDestination(destination)
+    }
+
+    private func setDestination(_ destination: CaptureDestination?) {
+        guard destination != selectedDestination else { return }
+        selectedDestination = destination
+        conductorNotice = nil
+        refreshAuthNotice()
     }
 
     // MARK: - Submit gating
@@ -641,7 +719,11 @@ public final class CaptureViewModel: ObservableObject {
     /// Submit is disabled when transcript, notes, and screenshot are all
     /// empty (plan U8 edge scenario); screenshot-only is allowed.
     public var canSubmit: Bool {
-        !transcriptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // A Conductor takes text only, so a screenshot alone can't be sent.
+        if case .conductor = selectedDestination {
+            return ConductorMessage.compose(transcript: transcriptText, notes: notesText) != nil
+        }
+        return !transcriptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !notesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || screenshotData != nil
     }
@@ -655,7 +737,25 @@ public final class CaptureViewModel: ObservableObject {
     /// Authentication failures retain the draft; the user explicitly submits
     /// again once sign-in succeeds.
     public func updateSubmissionAuthState(_ state: AuthState, errorMessage: String? = nil) {
-        switch state {
+        authState = state
+        authErrorMessage = errorMessage
+        refreshAuthNotice()
+    }
+
+    /// Sign-in only matters for cloud planning projects.
+    private func refreshAuthNotice() {
+        switch selectedDestination {
+        case .conductor:
+            submissionAuthNotice = nil
+            return
+        case nil where authState == .signedOut:
+            submissionAuthNotice = nil
+            return
+        default:
+            break
+        }
+        let errorMessage = authErrorMessage
+        switch authState {
         case .signedIn:
             submissionAuthNotice = nil
         case .signingIn:
@@ -668,6 +768,20 @@ public final class CaptureViewModel: ObservableObject {
     }
 
     // MARK: - Submit
+
+    /// What a Conductor send would carry. The message id is derived from the
+    /// capture's `clientId`, so retrying is idempotent.
+    public func conductorPayload() -> (sessionId: String, messageId: String, text: String)? {
+        guard case let .conductor(sessionId) = selectedDestination,
+              let text = ConductorMessage.compose(transcript: transcriptText, notes: notesText)
+        else { return nil }
+        return (sessionId, clientId.lowercased(), text)
+    }
+
+    /// Remembers where the last capture actually went.
+    func noteSent(to destination: CaptureDestination) {
+        try? store.setLastUsedDestination(destination)
+    }
 
     /// Builds and queues a `CaptureDraft`, never touching the network
     /// (TECH-SPEC F2.1 / plan U8: "NO network on the submit path, ever").
@@ -717,6 +831,7 @@ public final class CaptureViewModel: ObservableObject {
         }
 
         try? store.setLastUsedProjectId(project.id)
+        noteSent(to: .project(id: project.id))
 
         let draft = CaptureDraft(
             clientId: clientId,

@@ -54,6 +54,13 @@ Whistle collapses "I should write this up later" into "it's already being writte
 - F2.5 Pipeline retries transient failures (exponential backoff, ≥5 attempts over ~30 min) and surfaces terminal failures in history with a "Retry" affordance.
 - F2.6 After the message is sent, the backend polls session status; when the agent goes `idle`, it fetches the final agent message, extracts the clarifying questions, and stores them on the capture record.
 
+### Conductor destination (F7)
+- F7.1 A capture can be sent to a **Conductor**: a chat in the Conductor app on the same Mac, reached over Conductor's local connected-apps MCP server. No Whistle account, API key, or cloud backend is involved.
+- F7.2 The panel's "TO:" picker lists saved Conductors above cloud projects, and defaults to the last-used destination, then the default Conductor.
+- F7.3 Conductors are added by pasting a chat link (no way to list them is known yet). Settings → Conductor manages the address, sign-in, and saved chats (add, rename, remove, default).
+- F7.4 The message is the transcript, a blank line, then the notes — no prompt template. It is queued behind any running turn rather than steering it.
+- F7.5 The send happens inline (an exception to F1.6): the panel shows "Sending…", closes on success, and on failure keeps the draft with a notice offering Retry, Reconnect, or Open Settings.
+
 ### History (F3)
 - F3.1 The History window leads with the most recent captures and shows a status chip per capture: *Waiting for network / Queued → Creating workspace → Agent working → Ready / Sent–status unknown / Failed*. (Exact mapping of local + server states to chips: Tech Spec §4.4.) Status changes in-flight are otherwise communicated by notifications (F4), not a persistent menu.
 - F3.2 Each item deep-links into its Conductor workspace (`deepLink` from the API). Opening a deep link marks the capture *opened* (see Success metrics).
@@ -67,8 +74,8 @@ Whistle collapses "I should write this up later" into "it's already being writte
 - F4.2 Local notification on terminal failure with the reason and a retry action.
 
 ### Onboarding & settings (F5)
-- F5.1 First-run wizard, reordered for time-to-first-value: (1) sign in; (2) **one combined** permission screen for mic + speech recognition, with a live status row per permission (not a separate explainer screen each); (3) paste Conductor API key with a link to `app.conductor.build/users/api-keys` and inline validation via `GET /v0/projects`; (4) default project — chosen automatically, with no step shown, when the account has exactly one project; (5) guided test capture, with a one-line "Your hotkey is ⌥⇧W — change" affordance rather than a dedicated hotkey step; (6) **screen recording is offered after the first successful test capture**, as an upsell ("Add screenshots to future captures"), not a blocking wizard step — capture already degrades gracefully without it (see Error & edge states), and requiring a System Settings round-trip before any value lands would jeopardize the 5-minute activation target. Wizard progress persists across app relaunch (the screen-recording grant, like screen-recording changes generally, can require the app to relaunch).
-- F5.2 Settings: hotkey, default project, agent (`claude`/`codex`/`cursor`), model override, screenshot on/off default, edit prompt template (with "reset to default" and a lint warning when the template's "How to end" section is missing, since clarifying-question extraction depends on it), account/sign-out, API key management (masked, replaceable).
+- F5.1 First-run wizard, Conductor-first: (1) **connect to the local Conductor** — turn on Settings → Remote control → "Allow other apps to control Conductor over MCP", paste the copied address, and sign in in the browser; (2) **pick a Conductor chat** by pasting its link; (3) **one combined** permission screen for mic + speech recognition, with a live status row per permission; (4) guided test capture, with a one-line "Your hotkey is ⌥⇧W — change" affordance rather than a dedicated hotkey step; (5) **screen recording is offered after the first successful test capture**, as an upsell ("Add screenshots to future captures"), not a blocking step. Steps 1 and 2 are the only hard gates. The wizard asks for no Whistle sign-in and no Conductor API key: **cloud planning** (sign-in, API keys, default project — F1.5, F2) is optional and set up in Settings, linked from the final screen. Wizard progress persists across app relaunch; an unfinished wizard from the earlier sign-in-first flow restarts at step 1, keeping permission grants.
+- F5.2 Settings: Conductor connection and saved chats (F7); hotkey, default project, agent (`claude`/`codex`/`cursor`), model override, screenshot on/off default, edit prompt template (with "reset to default" and a lint warning when the template's "How to end" section is missing, since clarifying-question extraction depends on it), account/sign-out, API key management (masked, replaceable).
 - F5.3 Prompt template is user-editable text with documented `{{variables}}`; stored per-user in the backend so it follows the user to future clients (iOS).
 
 ### Product/distribution (F6)
@@ -79,6 +86,7 @@ Whistle collapses "I should write this up later" into "it's already being writte
 
 ## Scope Boundaries (non-goals for v1)
 
+- Conductor sends (F7) are **text only** (no screenshot), are **not recorded in History**, raise no Ready notification, and are not queued offline. F1.7, F2–F4 apply to cloud planning projects only.
 - No iOS app (architecture must anticipate it — see Tech Spec §12 — but nothing ships).
 - No in-app chat with the agent; review/answer questions happens in Conductor itself.
 - No editing or re-submitting a capture after submission (retry re-runs the same payload).

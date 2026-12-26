@@ -28,7 +28,7 @@ SyncEngine does not own authentication — it calls `ConvexService` methods that
 
 ### CaptureStore
 
-The GRDB-backed SQLite store for on-device capture data. Manages four tables: `pending_captures` (the offline-first queue of CaptureDrafts), `history_cache` (a local mirror of recent server records for offline History), `projects_snapshot` (last-fetched project list for the project picker), and `app_state` (a key/value table for small app-level state such as last-used project). Screenshot bytes are stored as on-disk temp files referenced by path, not as SQLite blobs.
+The GRDB-backed SQLite store for on-device capture data. Manages four tables: `pending_captures` (the offline-first queue of CaptureDrafts), `history_cache` (a local mirror of recent server records for offline History), `projects_snapshot` (last-fetched project list for the project picker), and `app_state` (a key/value table for small app-level state such as last-used project and last-used Capture destination). Screenshot bytes are stored as on-disk temp files referenced by path, not as SQLite blobs.
 
 ### ConvexService
 
@@ -53,3 +53,21 @@ Non-obvious rules: live hypotheses are non-monotonic (a revision can rewrite ear
 The legacy speech path's (macOS 14–15) named process for long dictation sessions: recognition is deliberately restarted in segments because the OS recognizer cannot sustain long-form sessions, and each finalized segment is stitched onto the committed transcript with a single-space join. The macOS 26 analyzer path supports long-form sessions natively and does not task-cycle — finality there is derived per result from the analyzer's volatile time range instead of per segment.
 
 *Avoid:* segment restarts, recognizer recycling.
+
+## Conductor domain
+
+### Conductor (local orchestrator)
+
+A chat in the Conductor desktop app on the same Mac that orchestrates work and can receive captures as ordinary user messages. Whistle reaches it through the app's local connected-apps MCP server, signed in via OAuth.
+
+Distinct from the Conductor **cloud API**, which the backend pipeline uses with an API key to create planning workspaces.
+
+### Conductor target
+
+A Conductor saved in Whistle as somewhere captures can go: the chat's session id, its workspace id when known, and a user-editable name. Created by pasting the chat's link; one saved target is the default. The session id is its identity, so a changed server port keeps every target.
+
+*Avoid:* Conductor project.
+
+### Capture destination
+
+Where a capture is sent: either a cloud planning project or a Conductor target. The two behave differently — a project capture becomes a CaptureDraft that is queued, synced, and shown in History; a Conductor capture is sent immediately as text and leaves no local record. The last-used destination is remembered.

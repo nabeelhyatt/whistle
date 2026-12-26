@@ -1,14 +1,12 @@
 // OnboardingGatingTests.swift
 // Plan U10 scenarios (all against fakes — no network, no TCC, no real
 // Keychain), plus the SettingsWindow / TemplateEditor scenarios:
-//   - Happy: all-granted path reaches test capture in the new order;
-//     completion flag persists.
+//   - Happy: connect -> pick -> permissions -> test capture -> upsell; no
+//     Auth0 sign-in anywhere; completion flag persists.
 //   - Edge: each permission denied on the combined screen -> wizard
-//     proceeds with degraded messaging (never hard-blocks except sign-in
-//     and API key).
-//   - Error: invalid key -> inline error, step doesn't advance.
-//   - Happy: exactly one project -> project step skipped/auto-selected.
-//   - Happy: multiple projects -> picker step shown.
+//     proceeds with degraded messaging (only the Conductor steps gate).
+//   - Error: connect failure -> inline error, step doesn't advance.
+//   - Edge: state saved by the sign-in-first wizard migrates on load.
 //   - Happy: template edit -> save calls templates.update; reset restores
 //     the default.
 //   - Happy: lint warns on a missing "How to end" contract block (the
@@ -277,50 +275,48 @@ private struct StubError: Error {}
 
 @MainActor
 private enum OnboardingTestSupport {
-    /// Builds a fully-faked wizard. Every seam is scriptable; defaults are
-    /// the all-granted happy path with a single project.
-    static func makeViewModel(
-        convex: FakeOnboardingConvexService = FakeOnboardingConvexService(),
+    struct Wizard {
+        let viewModel: OnboardingViewModel
+        let conductor: ConductorController
+        let transport: FakeConductorTransport
+        let relaunches: () -> Int
+    }
+
+    /// Builds a fully-faked wizard. Defaults are the all-granted happy path.
+    static func makeWizard(
         stateStore: OnboardingStateStoring = InMemoryOnboardingStateStore(),
+        settings: InMemoryConductorSettingsStore = InMemoryConductorSettingsStore(),
         micGranted: Bool = true,
-        speechGranted: Bool = true,
+        speechStatus: @escaping @MainActor () -> PermissionState = { .granted },
         speechAvailability: SpeechModelAvailability = .available,
-        screenRecordingGranted: Bool = false,
-        screenRecordingRequestResult: Bool = false,
-        projects: [Project] = [Project(id: "proj-1", name: "Only Project", gitRemote: "git@example.com:one.git")]
-    ) -> (viewModel: OnboardingViewModel, convex: FakeOnboardingConvexService, auth: AuthController, relaunches: () -> Int) {
-        convex.projectsToYield = projects
-
-        let auth = AuthController(
-            authProvider: MockAuthProvider(),
-            convexService: convex,
-            breadcrumbStore: InMemoryAuthBreadcrumbStore()
-        )
-
+        screenRecordingRequestResult: Bool = false
+    ) -> Wizard {
+        let transport = FakeConductorTransport()
+        let conductor = ConductorFixtures.controller(transport: transport, settings: settings)
         let permissions = OnboardingPermissions(
             micStatus: { micGranted ? .granted : .denied },
             requestMic: { micGranted },
-            speechStatus: { speechGranted ? .granted : .denied },
-            requestSpeech: { speechGranted },
+            speechStatus: speechStatus,
+            requestSpeech: { true },
             speechModelAvailability: { speechAvailability }
         )
-
         let relaunchCounter = Counter()
         let screenRecording = ScreenRecordingAccess(
-            isGranted: { screenRecordingGranted },
+            isGranted: { false },
             request: { screenRecordingRequestResult },
             openSystemSettings: {},
             relaunchApp: { relaunchCounter.increment() }
         )
-
         let viewModel = OnboardingViewModel(
-            auth: auth,
-            convex: convex,
+            conductor: conductor,
             permissions: permissions,
             screenRecording: screenRecording,
             stateStore: stateStore
         )
-        return (viewModel, convex, auth, { relaunchCounter.value })
+        return Wizard(
+            viewModel: viewModel, conductor: conductor, transport: transport,
+            relaunches: { relaunchCounter.value }
+        )
     }
 
     final class Counter: @unchecked Sendable {
@@ -330,13 +326,18 @@ private enum OnboardingTestSupport {
         func increment() { lock.withGuard { count += 1 } }
     }
 
-    /// Drives the wizard through sign-in + permissions + API key with the
-    /// given fakes — the common prefix of most scenarios.
-    static func advanceThroughApiKey(_ viewModel: OnboardingViewModel, key: String = "ck_valid_key_1234") async {
-        await viewModel.signIn()
+    static func connect(_ viewModel: OnboardingViewModel) async {
+        viewModel.addressInput = ConductorFixtures.address
+        await viewModel.connectConductor()
+    }
+
+    /// Drives the wizard through the Conductor steps and permissions.
+    static func advanceToTestCapture(_ viewModel: OnboardingViewModel) async {
+        await connect(viewModel)
+        viewModel.chatLinkInput = "conductor://workspace?id=ws-1&session=sess-1"
+        await viewModel.addConductor()
+        viewModel.continueFromPick()
         viewModel.continueFromPermissions()
-        viewModel.apiKeyInput = key
-        await viewModel.submitApiKey()
     }
 }
 
@@ -344,429 +345,244 @@ private enum OnboardingTestSupport {
 
 @MainActor
 final class OnboardingGatingTests: XCTestCase {
-    // MARK: Happy: all-granted path reaches test capture in the reordered flow; completion persists
+    func testFreshWizardStartsAtConductorConnect() {
+        let wizard = OnboardingTestSupport.makeWizard()
 
-    func testAllGrantedPathReachesTestCaptureInOrderAndCompletionFlagPersists() async throws {
+        XCTAssertEqual(wizard.viewModel.step, .conductorConnect)
+        XCTAssertFalse(wizard.viewModel.isCompleted)
+    }
+
+    func testConnectStepAdvancesToPickOnceConnected() async {
+        let wizard = OnboardingTestSupport.makeWizard()
+
+        await OnboardingTestSupport.connect(wizard.viewModel)
+
+        XCTAssertEqual(wizard.viewModel.step, .conductorPick)
+    }
+
+    func testConnectFailureStaysOnStepWithInlineError() async {
+        let wizard = OnboardingTestSupport.makeWizard()
+        wizard.transport.isUnreachable = true
+
+        await OnboardingTestSupport.connect(wizard.viewModel)
+
+        XCTAssertEqual(wizard.viewModel.step, .conductorConnect)
+        XCTAssertNotNil(wizard.conductor.lastErrorMessage)
+    }
+
+    func testPickStepRequiresAValidatedConductorBeforeContinue() async {
+        let wizard = OnboardingTestSupport.makeWizard()
+        await OnboardingTestSupport.connect(wizard.viewModel)
+
+        wizard.viewModel.continueFromPick()
+        XCTAssertEqual(wizard.viewModel.step, .conductorPick)
+
+        wizard.viewModel.chatLinkInput = "conductor://workspace?id=ws-1&session=unknown"
+        await wizard.viewModel.addConductor()
+        wizard.viewModel.continueFromPick()
+        XCTAssertEqual(wizard.viewModel.step, .conductorPick)
+    }
+
+    func testPickAdvancesToPermissionsThenTestCapture() async {
+        let wizard = OnboardingTestSupport.makeWizard()
+        await OnboardingTestSupport.connect(wizard.viewModel)
+        wizard.viewModel.chatLinkInput = "conductor://workspace?id=ws-1&session=sess-1"
+        await wizard.viewModel.addConductor()
+
+        wizard.viewModel.continueFromPick()
+        XCTAssertEqual(wizard.viewModel.step, .permissions)
+        wizard.viewModel.continueFromPermissions()
+        XCTAssertEqual(wizard.viewModel.step, .testCapture)
+        XCTAssertEqual(wizard.viewModel.conductorName, "Whistle Conductor")
+    }
+
+    func testWizardCompletesWithoutAuth0SignIn() async {
         let store = InMemoryOnboardingStateStore()
-        let (viewModel, convex, _, _) = OnboardingTestSupport.makeViewModel(stateStore: store)
+        let wizard = OnboardingTestSupport.makeWizard(stateStore: store)
+        await OnboardingTestSupport.advanceToTestCapture(wizard.viewModel)
 
-        XCTAssertEqual(viewModel.step, .signIn)
-
-        // (1) sign in — hard gate
-        await viewModel.signIn()
-        XCTAssertEqual(viewModel.step, .permissions)
-
-        // (2) combined permission screen, both granted
-        viewModel.refreshPermissionStatuses()
-        XCTAssertEqual(viewModel.micState, .granted)
-        XCTAssertEqual(viewModel.speechState, .granted)
-        viewModel.continueFromPermissions()
-        XCTAssertEqual(viewModel.step, .apiKey)
-
-        // (3) API key — one atomic probe-and-store call (multi-org plan:
-        // `orgs:addKey`, replacing the old single-key
-        // `conductorSetAndValidateKey` shim)
-        viewModel.apiKeyInput = "ck_valid_key_1234"
-        await viewModel.submitApiKey()
-        XCTAssertEqual(convex.orgAddKeyCalls.map(\.key), ["ck_valid_key_1234"])
-
-        // (4) exactly one project -> auto-selected, NO picker step: we land
-        // directly on the test capture.
-        XCTAssertEqual(viewModel.step, .testCapture)
-
-        // (5) guided test capture -> (6) upsell
         var captureTriggered = false
-        viewModel.onTriggerTestCapture = { captureTriggered = true }
-        viewModel.startTestCapture()
+        wizard.viewModel.onTriggerTestCapture = { captureTriggered = true }
+        wizard.viewModel.startTestCapture()
         XCTAssertTrue(captureTriggered)
-        viewModel.noteTestCaptureSubmitted()
-        XCTAssertEqual(viewModel.step, .screenRecordingUpsell)
+        wizard.viewModel.noteTestCaptureSubmitted()
+        XCTAssertEqual(wizard.viewModel.step, .screenRecordingUpsell)
+        wizard.viewModel.declineScreenshots()
 
-        // (6) declining the upsell completes the wizard
-        viewModel.declineScreenshots()
-        XCTAssertEqual(viewModel.step, .done)
-        XCTAssertTrue(viewModel.isCompleted)
-
-        // Completion flag persists: a fresh view model over the SAME store
-        // (simulated relaunch) starts done — first-run-only wizard.
+        XCTAssertEqual(wizard.viewModel.step, .done)
         XCTAssertTrue(store.load().completed)
-        let (relaunched, _, _, _) = OnboardingTestSupport.makeViewModel(convex: convex, stateStore: store)
-        XCTAssertEqual(relaunched.step, .done)
-        XCTAssertTrue(relaunched.isCompleted)
+        XCTAssertEqual(OnboardingTestSupport.makeWizard(stateStore: store).viewModel.step, .done)
     }
 
-    // MARK: Gate: sign-in hard-blocks
+    // MARK: Migration from the sign-in-first wizard
 
-    func testSignInFailureKeepsWizardOnSignInStepWithInlineError() async throws {
-        let convex = FakeOnboardingConvexService()
+    func testLegacyMidWizardStateRestartsAtConductorConnectKeepingPermissionGrants() async {
+        let store = InMemoryOnboardingStateStore(initial: OnboardingState(
+            step: .screenRecordingUpsell, micGranted: true, speechGranted: true,
+            testCaptureCompleted: true, flowVersion: nil
+        ))
+
+        let wizard = OnboardingTestSupport.makeWizard(stateStore: store)
+
+        XCTAssertEqual(wizard.viewModel.step, .conductorConnect)
+        XCTAssertEqual(wizard.viewModel.micState, .granted)
+        XCTAssertEqual(wizard.viewModel.speechState, .granted)
+        XCTAssertEqual(store.load().flowVersion, OnboardingState.currentFlowVersion)
+
+        // The old test capture must not strand the new test-capture step.
+        await OnboardingTestSupport.advanceToTestCapture(wizard.viewModel)
+        wizard.viewModel.noteTestCaptureSubmitted()
+        XCTAssertEqual(wizard.viewModel.step, .screenRecordingUpsell)
+    }
+
+    func testLegacyCompletedStateReopensForConductorSetupOnly() async throws {
+        let json = #"{"step":"done","micGranted":true,"speechGranted":true,"testCaptureCompleted":true,"completed":true}"#
+        let legacy = try JSONDecoder().decode(OnboardingState.self, from: Data(json.utf8))
+        let store = InMemoryOnboardingStateStore(initial: legacy)
+
+        let wizard = OnboardingTestSupport.makeWizard(stateStore: store)
+
+        XCTAssertFalse(wizard.viewModel.isCompleted)
+        XCTAssertTrue(wizard.viewModel.isConductorSetupOnly)
+        XCTAssertEqual(wizard.viewModel.step, .conductorConnect)
+        XCTAssertEqual(wizard.viewModel.micState, .granted)
+
+        // connect -> pick -> straight to the test capture (no permissions),
+        // and the test capture finishes the wizard (no screenshot upsell).
+        await OnboardingTestSupport.connect(wizard.viewModel)
+        wizard.viewModel.chatLinkInput = "conductor://workspace?id=ws-1&session=sess-1"
+        await wizard.viewModel.addConductor()
+        wizard.viewModel.continueFromPick()
+        XCTAssertEqual(wizard.viewModel.step, .testCapture)
+
+        wizard.viewModel.noteTestCaptureSubmitted()
+        XCTAssertEqual(wizard.viewModel.step, .done)
+        XCTAssertTrue(store.load().completed)
+    }
+
+    func testReturningUserCanSkipConductorSetup() throws {
+        let json = #"{"step":"done","micGranted":true,"speechGranted":true,"testCaptureCompleted":true,"completed":true}"#
+        let store = InMemoryOnboardingStateStore(initial: try JSONDecoder().decode(OnboardingState.self, from: Data(json.utf8)))
+        let wizard = OnboardingTestSupport.makeWizard(stateStore: store)
+
+        wizard.viewModel.skipConductorSetup()
+
+        XCTAssertEqual(wizard.viewModel.step, .done)
+        XCTAssertTrue(store.load().completed)
+        // Finished on the current flow: never reopened again.
+        XCTAssertTrue(store.load().migrated().completed)
+    }
+
+    func testNewUserCannotSkipConductorSetup() {
+        let wizard = OnboardingTestSupport.makeWizard()
+
+        wizard.viewModel.skipConductorSetup()
+
+        XCTAssertEqual(wizard.viewModel.step, .conductorConnect)
+        XCTAssertFalse(wizard.viewModel.isCompleted)
+    }
+
+    // MARK: Resume
+
+    func testResumeOnConnectStepSkipsAheadWhenAlreadyConnected() {
+        let wizard = OnboardingTestSupport.makeWizard(settings: InMemoryConductorSettingsStore(ConductorSettings(
+            serverURL: URL(string: ConductorFixtures.address), hasConnected: true
+        )))
+
+        wizard.viewModel.resumeIfSatisfied()
+
+        XCTAssertEqual(wizard.viewModel.step, .conductorPick)
+    }
+
+    func testWizardStateRoundTripsThroughPersistenceAcrossSimulatedRelaunch() async {
         let store = InMemoryOnboardingStateStore()
-        // MockAuthProvider(fixedToken: nil) simulates a login that never
-        // yields a token — sign-in cannot complete.
-        let auth = AuthController(
-            authProvider: MockAuthProvider(fixedToken: nil),
-            convexService: convex,
-            breadcrumbStore: InMemoryAuthBreadcrumbStore()
-        )
-        let viewModel = OnboardingViewModel(
-            auth: auth,
-            convex: convex,
-            permissions: OnboardingPermissions(
-                micStatus: { .granted },
-                requestMic: { true },
-                speechStatus: { .granted },
-                requestSpeech: { true },
-                speechModelAvailability: { .available }
-            ),
-            screenRecording: ScreenRecordingAccess(
-                isGranted: { false }, request: { false },
-                openSystemSettings: {}, relaunchApp: {}
-            ),
-            stateStore: store
-        )
+        let first = OnboardingTestSupport.makeWizard(stateStore: store, speechStatus: { .denied })
+        await OnboardingTestSupport.connect(first.viewModel)
+        first.viewModel.chatLinkInput = "conductor://workspace?id=ws-1&session=sess-1"
+        await first.viewModel.addConductor()
+        first.viewModel.continueFromPick()
+        first.viewModel.refreshPermissionStatuses()
 
-        await viewModel.signIn()
-        XCTAssertEqual(viewModel.step, .signIn, "sign-in is a hard gate — no advance without a session")
-        XCTAssertNotNil(viewModel.signInError)
+        let second = OnboardingTestSupport.makeWizard(stateStore: store)
+
+        XCTAssertEqual(second.viewModel.step, .permissions)
+        XCTAssertEqual(second.viewModel.micState, .granted)
+        XCTAssertFalse(second.viewModel.isCompleted)
     }
 
-    // MARK: Edge: each permission denied -> proceeds with degraded messaging
+    // MARK: Permissions never block
 
-    func testMicDeniedStillAdvancesPastCombinedPermissionScreen() async throws {
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(micGranted: false)
+    func testDeniedPermissionsStillAdvance() async {
+        let wizard = OnboardingTestSupport.makeWizard(micGranted: false, speechStatus: { .denied })
 
-        await viewModel.signIn()
-        viewModel.refreshPermissionStatuses()
-        XCTAssertEqual(viewModel.micState, .denied)
-        XCTAssertEqual(viewModel.speechState, .granted)
+        await OnboardingTestSupport.advanceToTestCapture(wizard.viewModel)
 
-        // Denied mic never blocks (degraded: type-only capture).
-        viewModel.continueFromPermissions()
-        XCTAssertEqual(viewModel.step, .apiKey)
+        XCTAssertEqual(wizard.viewModel.step, .testCapture)
     }
 
-    func testSpeechDeniedStillAdvancesPastCombinedPermissionScreen() async throws {
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(speechGranted: false)
+    func testSpeechModelUnavailableSurfacesSystemSettingsGuidanceButDoesNotBlock() async {
+        let wizard = OnboardingTestSupport.makeWizard(speechAvailability: .unavailableRequiresSystemSettings)
 
-        await viewModel.signIn()
-        viewModel.refreshPermissionStatuses()
-        XCTAssertEqual(viewModel.speechState, .denied)
+        await wizard.viewModel.checkSpeechModelAvailability()
+        XCTAssertEqual(wizard.viewModel.speechModelAvailability, .unavailableRequiresSystemSettings)
+        await OnboardingTestSupport.advanceToTestCapture(wizard.viewModel)
 
-        viewModel.continueFromPermissions()
-        XCTAssertEqual(viewModel.step, .apiKey)
+        XCTAssertEqual(wizard.viewModel.step, .testCapture)
     }
 
-    func testBothPermissionsDeniedStillAdvances() async throws {
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(micGranted: false, speechGranted: false)
+    func testWindowRegainingKeyStatusRefreshesStalePermissionRowOnlyOnPermissionsStep() async {
+        final class Flag { var granted = false }
+        let speech = Flag()
+        let wizard = OnboardingTestSupport.makeWizard(speechStatus: { speech.granted ? .granted : .denied })
+        let controller = OnboardingWindowController(viewModel: wizard.viewModel)
+        let notification = Notification(name: NSWindow.didBecomeKeyNotification)
+        await OnboardingTestSupport.connect(wizard.viewModel)
+        wizard.viewModel.chatLinkInput = "conductor://workspace?id=ws-1&session=sess-1"
+        await wizard.viewModel.addConductor()
+        wizard.viewModel.continueFromPick()
+        wizard.viewModel.refreshPermissionStatuses()
+        XCTAssertEqual(wizard.viewModel.speechState, .denied)
 
-        await viewModel.signIn()
-        viewModel.refreshPermissionStatuses()
-        viewModel.continueFromPermissions()
-        XCTAssertEqual(viewModel.step, .apiKey, "wizard never hard-blocks except sign-in and API key")
+        speech.granted = true
+        controller.windowDidBecomeKey(notification)
+        XCTAssertEqual(wizard.viewModel.speechState, .granted)
+
+        wizard.viewModel.continueFromPermissions()
+        speech.granted = false
+        controller.windowDidBecomeKey(notification)
+        XCTAssertEqual(wizard.viewModel.speechState, .granted)
     }
 
-    // MARK: Fix #5: the permissions row must reflect true live status, even
-    // if the user grants access in System Settings while this
-    // already-created window is merely backgrounded (the one-shot `.task`
-    // that normally refreshes on first appearance never reruns in that
-    // case) -- `OnboardingWindowController.windowDidBecomeKey` must
-    // re-trigger the refresh whenever the wizard regains focus on the
-    // permissions step, and must NOT do so on other steps.
+    // MARK: Upsell only after first successful test capture; declining never blocks
 
-    func testWindowRegainingKeyStatusRefreshesStalePermissionRowOnPermissionsStep() async throws {
-        final class MutableFlag: @unchecked Sendable {
-            var granted = false
-        }
-        let speechFlag = MutableFlag()
-
-        let convex = FakeOnboardingConvexService()
-        let auth = AuthController(
-            authProvider: MockAuthProvider(),
-            convexService: convex,
-            breadcrumbStore: InMemoryAuthBreadcrumbStore()
-        )
-        let permissions = OnboardingPermissions(
-            micStatus: { .granted },
-            requestMic: { true },
-            speechStatus: { speechFlag.granted ? .granted : .denied },
-            requestSpeech: { speechFlag.granted },
-            speechModelAvailability: { .available }
-        )
-        let screenRecording = ScreenRecordingAccess(
-            isGranted: { false }, request: { false }, openSystemSettings: {}, relaunchApp: {}
-        )
-        let viewModel = OnboardingViewModel(
-            auth: auth,
-            convex: convex,
-            permissions: permissions,
-            screenRecording: screenRecording,
-            stateStore: InMemoryOnboardingStateStore()
-        )
-        let controller = OnboardingWindowController(viewModel: viewModel)
-
-        await viewModel.signIn()
-        viewModel.refreshPermissionStatuses()
-        XCTAssertEqual(viewModel.step, .permissions)
-        XCTAssertEqual(viewModel.speechState, .denied, "stale row: speech wasn't granted yet at last refresh")
-
-        // The user grants speech recognition in System Settings (outside
-        // this app) and switches back -- the window regains key status.
-        speechFlag.granted = true
-        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
-
-        XCTAssertEqual(viewModel.speechState, .granted, "regaining key status on the permissions step must refresh")
-    }
-
-    func testWindowRegainingKeyStatusDoesNotRefreshOnOtherSteps() async throws {
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(speechGranted: false)
-        let controller = OnboardingWindowController(viewModel: viewModel)
-
-        await viewModel.signIn()
-        viewModel.refreshPermissionStatuses()
-        XCTAssertEqual(viewModel.speechState, .denied)
-        viewModel.continueFromPermissions()
-        XCTAssertEqual(viewModel.step, .apiKey)
-
-        // Regaining key status on a later step must not silently mutate
-        // permission state that's no longer being shown.
-        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
-        XCTAssertEqual(viewModel.speechState, .denied)
-    }
-
-    func testSpeechModelUnavailableSurfacesSystemSettingsGuidanceButDoesNotBlock() async throws {
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(
-            speechAvailability: .unavailableRequiresSystemSettings
-        )
-
-        await viewModel.signIn()
-        await viewModel.checkSpeechModelAvailability()
-        XCTAssertEqual(viewModel.speechModelAvailability, .unavailableRequiresSystemSettings)
-
-        viewModel.continueFromPermissions()
-        XCTAssertEqual(viewModel.step, .apiKey, "missing dictation model degrades (type-only), never blocks")
-    }
-
-    // MARK: Error: invalid key -> inline error, step doesn't advance
-
-    func testInvalidKeyShowsInlineErrorAndDoesNotAdvanceOrStoreKey() async throws {
-        let convex = FakeOnboardingConvexService()
-        convex.orgAddKeyResult = .success(
-            OrgAddKeyResult(
-                ok: false,
-                error: "Conductor didn't accept that key. Check that you copied the whole key."
-            )
-        )
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(convex: convex)
-
-        await viewModel.signIn()
-        viewModel.continueFromPermissions()
-
-        viewModel.apiKeyInput = "ck_bad_key"
-        await viewModel.submitApiKey()
-
-        XCTAssertEqual(viewModel.step, .apiKey, "invalid key must not advance")
-        XCTAssertEqual(viewModel.apiKeyError, "Conductor didn't accept that key. Check that you copied the whole key.")
-        XCTAssertEqual(convex.orgAddKeyCalls.map(\.key), ["ck_bad_key"], "the atomic action is still called")
-        XCTAssertFalse(convex.settingsSnapshot.hasKey, "a rejected key must never be stored — there is no separate client-side save call to make")
-    }
-
-    func testValidateKeyNetworkErrorShowsInlineErrorAndDoesNotAdvance() async throws {
-        let convex = FakeOnboardingConvexService()
-        convex.orgAddKeyResult = .failure(StubError())
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(convex: convex)
-
-        await viewModel.signIn()
-        viewModel.continueFromPermissions()
-
-        viewModel.apiKeyInput = "ck_whatever"
-        await viewModel.submitApiKey()
-
-        XCTAssertEqual(viewModel.step, .apiKey)
-        XCTAssertEqual(viewModel.apiKeyError, "Couldn't reach Conductor. Check your connection and try again.")
-        XCTAssertFalse(convex.settingsSnapshot.hasKey)
-    }
-
-    func testEmptyKeyShowsInlineErrorWithoutCallingValidate() async throws {
-        let (viewModel, convex, _, _) = OnboardingTestSupport.makeViewModel()
-
-        await viewModel.signIn()
-        viewModel.continueFromPermissions()
-
-        viewModel.apiKeyInput = "   "
-        await viewModel.submitApiKey()
-
-        XCTAssertEqual(viewModel.step, .apiKey)
-        XCTAssertNotNil(viewModel.apiKeyError)
-        XCTAssertTrue(convex.orgAddKeyCalls.isEmpty)
-    }
-
-    // MARK: Happy: successful staging key entry surfaces the staging confirmation
-
-    func testSuccessfulStagingKeyEntrySetsStagingConfirmationState() async throws {
-        let convex = FakeOnboardingConvexService()
-        convex.orgAddKeyResult = .success(
-            OrgAddKeyResult(ok: true, orgId: "org-1", environment: .staging, projectsChanged: false, error: nil)
-        )
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(convex: convex)
-
-        await viewModel.signIn()
-        viewModel.continueFromPermissions()
-
-        viewModel.apiKeyInput = "ck_staging_key"
-        await viewModel.submitApiKey()
-
-        XCTAssertEqual(viewModel.connectedEnvironment, .staging)
-        XCTAssertNil(viewModel.apiKeyError)
-        XCTAssertEqual(viewModel.step, .testCapture, "a successful key still advances the wizard")
-    }
-
-    func testSuccessfulProdKeyEntryDoesNotSetStagingConfirmationState() async throws {
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel()
-
-        await viewModel.signIn()
-        viewModel.continueFromPermissions()
-
-        viewModel.apiKeyInput = "ck_prod_key"
-        await viewModel.submitApiKey()
-
-        XCTAssertNil(viewModel.connectedEnvironment)
-    }
-
-    func testResumedKeyStepUsesStoredStagingEnvironmentForDashboardLink() async throws {
-        let convex = FakeOnboardingConvexService()
-        convex.settingsSnapshot = SettingsSnapshot(
-            defaultProjectId: nil, agent: "claude", model: nil,
-            screenshotsEnabled: true, hasKey: true, lastFour: "ging", environment: .staging
-        )
-        let stateStore = InMemoryOnboardingStateStore(
-            initial: OnboardingState(step: .apiKey)
-        )
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(
-            convex: convex, stateStore: stateStore
-        )
-
-        await viewModel.loadStoredKeyEnvironment()
-
-        XCTAssertEqual(viewModel.connectedEnvironment, .staging)
-    }
-
-    // MARK: Happy: exactly one project -> step skipped, auto-selected
-
-    func testSingleProjectAutoSelectsWithNoPickerStepAndPatchesDefaultProject() async throws {
-        let (viewModel, convex, _, _) = OnboardingTestSupport.makeViewModel(
-            projects: [Project(id: "proj-only", name: "Solo", gitRemote: "git@example.com:solo.git")]
-        )
-
-        await OnboardingTestSupport.advanceThroughApiKey(viewModel)
-
-        XCTAssertEqual(viewModel.step, .testCapture, "single-project accounts skip the picker entirely")
-        XCTAssertEqual(viewModel.selectedProjectId, "proj-only")
-        XCTAssertEqual(convex.settingsUpdateCalls.count, 1)
-        XCTAssertEqual(convex.settingsUpdateCalls.first?.defaultProjectId, .set("proj-only"))
-    }
-
-    // MARK: Happy: multiple projects -> picker step shown
-
-    func testMultipleProjectsShowsPickerStepAndSelectionAdvances() async throws {
-        let (viewModel, convex, _, _) = OnboardingTestSupport.makeViewModel(projects: [
-            Project(id: "proj-a", name: "Alpha", gitRemote: "git@example.com:a.git"),
-            Project(id: "proj-b", name: "Beta", gitRemote: "git@example.com:b.git"),
-        ])
-
-        await OnboardingTestSupport.advanceThroughApiKey(viewModel)
-
-        XCTAssertEqual(viewModel.step, .projectSelection, "multi-project accounts get the picker")
-        XCTAssertEqual(viewModel.projects.count, 2)
-        // First project pre-selected so Continue is never a dead end.
-        XCTAssertEqual(viewModel.selectedProjectId, "proj-a")
-
-        viewModel.selectedProjectId = "proj-b"
-        await viewModel.confirmProjectSelection()
-
-        XCTAssertEqual(viewModel.step, .testCapture)
-        XCTAssertEqual(convex.settingsUpdateCalls.last?.defaultProjectId, .set("proj-b"))
-    }
-
-    // MARK: Happy: upsell only after first successful test capture; declining never blocks
-
-    func testScreenRecordingUpsellShownOnlyAfterFirstSuccessfulTestCapture() async throws {
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel()
-
-        await OnboardingTestSupport.advanceThroughApiKey(viewModel)
-        XCTAssertEqual(viewModel.step, .testCapture)
-        XCTAssertFalse(viewModel.testCaptureCompleted)
-
-        // The upsell never appears before the capture panel reports a
-        // submit — there is no path from .testCapture to the upsell except
-        // noteTestCaptureSubmitted().
-        viewModel.noteTestCaptureSubmitted()
-        XCTAssertEqual(viewModel.step, .screenRecordingUpsell)
-        XCTAssertTrue(viewModel.testCaptureCompleted)
-    }
-
-    func testUpsellGrantRequiringRelaunchOffersRelaunchAndPersistsProgress() async throws {
+    func testUpsellGrantRequiringRelaunchOffersRelaunchAndPersistsProgress() async {
         let store = InMemoryOnboardingStateStore()
-        let (viewModel, _, _, relaunches) = OnboardingTestSupport.makeViewModel(
-            stateStore: store,
-            screenRecordingGranted: false,
-            screenRecordingRequestResult: false
-        )
+        let wizard = OnboardingTestSupport.makeWizard(stateStore: store)
+        await OnboardingTestSupport.advanceToTestCapture(wizard.viewModel)
+        XCTAssertFalse(wizard.viewModel.testCaptureCompleted)
+        wizard.viewModel.noteTestCaptureSubmitted()
 
-        await OnboardingTestSupport.advanceThroughApiKey(viewModel)
-        viewModel.noteTestCaptureSubmitted()
-        XCTAssertEqual(viewModel.step, .screenRecordingUpsell)
+        wizard.viewModel.enableScreenshots()
+        XCTAssertTrue(wizard.viewModel.needsRelaunchForScreenRecording)
+        XCTAssertEqual(wizard.viewModel.step, .screenRecordingUpsell)
+        wizard.viewModel.relaunchForScreenRecording()
+        XCTAssertEqual(wizard.relaunches(), 1)
 
-        // CGRequestScreenCaptureAccess "granted but needs relaunch" shape:
-        // request returns false, preflight still false.
-        viewModel.enableScreenshots()
-        XCTAssertTrue(viewModel.needsRelaunchForScreenRecording)
-        XCTAssertEqual(viewModel.step, .screenRecordingUpsell, "upsell is non-blocking, not auto-completed")
-
-        viewModel.relaunchForScreenRecording()
-        XCTAssertEqual(relaunches(), 1)
-
-        // The relaunched wizard resumes at the upsell with the test capture
-        // already recorded — no progress lost (F5.1 persistence).
         let persisted = store.load()
         XCTAssertEqual(persisted.step, .screenRecordingUpsell)
         XCTAssertTrue(persisted.testCaptureCompleted)
         XCTAssertFalse(persisted.completed)
     }
 
-    func testUpsellImmediateGrantCompletesWizard() async throws {
-        let (viewModel, _, _, _) = OnboardingTestSupport.makeViewModel(screenRecordingRequestResult: true)
+    func testUpsellImmediateGrantCompletesWizard() async {
+        let wizard = OnboardingTestSupport.makeWizard(screenRecordingRequestResult: true)
+        await OnboardingTestSupport.advanceToTestCapture(wizard.viewModel)
+        wizard.viewModel.noteTestCaptureSubmitted()
 
-        await OnboardingTestSupport.advanceThroughApiKey(viewModel)
-        viewModel.noteTestCaptureSubmitted()
+        wizard.viewModel.enableScreenshots()
 
-        viewModel.enableScreenshots()
-        XCTAssertTrue(viewModel.screenRecordingGranted)
-        XCTAssertEqual(viewModel.step, .done)
-        XCTAssertTrue(viewModel.isCompleted)
-    }
-
-    // MARK: Edge: relaunch mid-flow resumes at the right step with grants intact
-
-    func testWizardStateRoundTripsThroughPersistenceAcrossSimulatedRelaunch() async throws {
-        let store = InMemoryOnboardingStateStore()
-        let (first, convex, _, _) = OnboardingTestSupport.makeViewModel(
-            stateStore: store,
-            micGranted: true,
-            speechGranted: false
-        )
-
-        // Advance past step 2 (permissions recorded: mic granted, speech
-        // denied) into step 3 — then "kill" the app.
-        await first.signIn()
-        first.refreshPermissionStatuses()
-        first.continueFromPermissions()
-        XCTAssertEqual(first.step, .apiKey)
-
-        // Relaunch: a NEW view model over the same store must resume at
-        // .apiKey with the mic grant intact (PRD F5.1 persistence).
-        let (second, _, _, _) = OnboardingTestSupport.makeViewModel(convex: convex, stateStore: store)
-        XCTAssertEqual(second.step, .apiKey, "relaunch mid-flow resumes at the persisted step")
-        XCTAssertEqual(second.micState, .granted, "earlier grants survive the relaunch")
-        XCTAssertFalse(second.isCompleted)
+        XCTAssertTrue(wizard.viewModel.screenRecordingGranted)
+        XCTAssertEqual(wizard.viewModel.step, .done)
     }
 
     func testUserDefaultsStoreRoundTripsState() throws {
@@ -777,47 +593,9 @@ final class OnboardingGatingTests: XCTestCase {
         let store = UserDefaultsOnboardingStateStore(defaults: defaults)
         XCTAssertEqual(store.load(), OnboardingState(), "missing data decodes to the initial state")
 
-        let state = OnboardingState(
-            step: .testCapture, micGranted: true, speechGranted: true,
-            testCaptureCompleted: false, completed: false
-        )
+        let state = OnboardingState(step: .testCapture, micGranted: true, speechGranted: true)
         store.save(state)
         XCTAssertEqual(UserDefaultsOnboardingStateStore(defaults: defaults).load(), state)
-    }
-
-    // MARK: Integration: capture panel submit callback drives the wizard's test-capture gate
-
-    func testCapturePanelSubmitCallbackFiresWithClientIdOnRealSubmit() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("whistle-onboarding-panel-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let captureStore = try CaptureStore(
-            path: tempDir.appendingPathComponent("test.sqlite").path,
-            screenshotsDirectory: tempDir.appendingPathComponent("screenshots")
-        )
-
-        let viewModel = CaptureViewModel(
-            store: captureStore,
-            transcriptionServiceFactory: { FakeTranscriptionService() },
-            micPermissionStatus: { .granted }
-        )
-        viewModel.beginCapture()
-        viewModel.notesText = "guided test capture"
-
-        // Same shape as CapturePanelController.handleSubmit: submit, then
-        // report the clientId (the onboarding wizard's advance signal).
-        var reported: String?
-        let result = viewModel.submit()
-        if case .submitted(let clientId) = result {
-            reported = clientId
-        }
-        XCTAssertEqual(reported, viewModel.clientId)
-
-        let (wizard, _, _, _) = OnboardingTestSupport.makeViewModel()
-        await OnboardingTestSupport.advanceThroughApiKey(wizard)
-        wizard.noteTestCaptureSubmitted()
-        XCTAssertEqual(wizard.step, .screenRecordingUpsell)
     }
 }
 
@@ -837,7 +615,8 @@ final class SettingsViewModelTests: XCTestCase {
     }
 
     func testAgentModelScreenshotAndDefaultProjectSavesCallSettingsUpdate() async throws {
-        let (viewModel, convex, _) = makeViewModel()
+        let (viewModel, convex, auth) = makeViewModel()
+        await auth.signIn()
         await viewModel.load()
 
         await viewModel.saveAgent("codex")
@@ -863,7 +642,8 @@ final class SettingsViewModelTests: XCTestCase {
         convex.orgKeysStore = [
             OrgKeyInfo(orgId: "org-1", label: "Personal", displayName: "Personal", lastFour: "9xyz", environment: .prod, createdAt: Date())
         ]
-        let (viewModel, _, _) = makeViewModel(convex: convex)
+        let (viewModel, _, auth) = makeViewModel(convex: convex)
+        await auth.signIn()
         await viewModel.load()
 
         XCTAssertEqual(viewModel.orgKeys.map(\.orgId), ["org-1"])
@@ -871,7 +651,8 @@ final class SettingsViewModelTests: XCTestCase {
     }
 
     func testAddKeySuccessAppendsOrgKeyAndClearsFormAndSetsSuccessState() async throws {
-        let (viewModel, convex, _) = makeViewModel()
+        let (viewModel, convex, auth) = makeViewModel()
+        await auth.signIn()
         await viewModel.load()
         XCTAssertTrue(viewModel.orgKeys.isEmpty)
 
@@ -895,7 +676,8 @@ final class SettingsViewModelTests: XCTestCase {
         convex.orgAddKeyResult = .success(
             OrgAddKeyResult(ok: false, error: "Conductor didn't accept that key. Check that you copied the whole key.")
         )
-        let (viewModel, _, _) = makeViewModel(convex: convex)
+        let (viewModel, _, auth) = makeViewModel(convex: convex)
+        await auth.signIn()
         await viewModel.load()
 
         viewModel.newKeyInput = "ck_revoked"
@@ -912,7 +694,8 @@ final class SettingsViewModelTests: XCTestCase {
         convex.orgAddKeyResult = .success(
             OrgAddKeyResult(ok: true, orgId: "org-1", environment: .prod, projectsChanged: true, error: nil)
         )
-        let (viewModel, _, _) = makeViewModel(convex: convex)
+        let (viewModel, _, auth) = makeViewModel(convex: convex)
+        await auth.signIn()
         await viewModel.load()
 
         viewModel.newKeyInput = "ck_new_key_7890"
@@ -928,7 +711,8 @@ final class SettingsViewModelTests: XCTestCase {
             OrgKeyInfo(orgId: "org-1", label: "Personal", displayName: "Personal", lastFour: "aaaa", environment: .prod, createdAt: Date()),
             OrgKeyInfo(orgId: "org-2", label: "Work", displayName: "Work", lastFour: "bbbb", environment: .prod, createdAt: Date())
         ]
-        let (viewModel, _, _) = makeViewModel(convex: convex)
+        let (viewModel, _, auth) = makeViewModel(convex: convex)
+        await auth.signIn()
         await viewModel.load()
         XCTAssertEqual(viewModel.orgKeys.count, 2)
 
@@ -943,7 +727,8 @@ final class SettingsViewModelTests: XCTestCase {
         convex.orgKeysStore = [
             OrgKeyInfo(orgId: "org-1", label: "Personal", displayName: "Personal", lastFour: "aaaa", environment: .prod, createdAt: Date())
         ]
-        let (viewModel, _, _) = makeViewModel(convex: convex)
+        let (viewModel, _, auth) = makeViewModel(convex: convex)
+        await auth.signIn()
         await viewModel.load()
 
         await viewModel.renameKey(orgId: "org-1", label: "Side Project")
@@ -963,7 +748,8 @@ final class SettingsViewModelTests: XCTestCase {
             OrgKeyInfo(orgId: "org-1", label: "Personal", displayName: "Personal", lastFour: "aaaa", environment: .prod, createdAt: Date())
         ]
         convex.orgRemoveError = StubError()
-        let (viewModel, _, _) = makeViewModel(convex: convex)
+        let (viewModel, _, auth) = makeViewModel(convex: convex)
+        await auth.signIn()
         await viewModel.load()
 
         await viewModel.removeKey(orgId: "org-1")
@@ -979,7 +765,8 @@ final class SettingsViewModelTests: XCTestCase {
             OrgKeyInfo(orgId: "org-1", label: "Personal", displayName: "Personal", lastFour: "aaaa", environment: .prod, createdAt: Date())
         ]
         convex.orgRenameError = StubError()
-        let (viewModel, _, _) = makeViewModel(convex: convex)
+        let (viewModel, _, auth) = makeViewModel(convex: convex)
+        await auth.signIn()
         await viewModel.load()
 
         await viewModel.renameKey(orgId: "org-1", label: "Side Project")
@@ -991,7 +778,8 @@ final class SettingsViewModelTests: XCTestCase {
 
     func testSuccessfulAddFollowedByFailedRemoveDoesNotRetainSuccessMessage() async throws {
         let convex = FakeOnboardingConvexService()
-        let (viewModel, _, _) = makeViewModel(convex: convex)
+        let (viewModel, _, auth) = makeViewModel(convex: convex)
+        await auth.signIn()
         await viewModel.load()
 
         viewModel.newKeyInput = "ck_new_key_7890"
@@ -1013,7 +801,8 @@ final class SettingsViewModelTests: XCTestCase {
         convex.orgKeysStore = [
             OrgKeyInfo(orgId: "org-1", label: "Personal", displayName: "Personal", lastFour: "aaaa", environment: .prod, createdAt: Date())
         ]
-        let (viewModel, _, _) = makeViewModel(convex: convex)
+        let (viewModel, _, auth) = makeViewModel(convex: convex)
+        await auth.signIn()
         await viewModel.load()
         XCTAssertEqual(viewModel.orgKeys.map(\.orgId), ["org-1"])
 
@@ -1026,6 +815,16 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.orgKeys.map(\.orgId), ["org-1"], "a transient orgs:list failure must not wipe the previously loaded list")
         XCTAssertEqual(viewModel.keyAddSucceeded, false)
         XCTAssertNotNil(viewModel.keyStatusMessage)
+    }
+
+    func testLoadWhileSignedOutDoesNotSetLoadError() async throws {
+        let convex = FakeOnboardingConvexService()
+        convex.settingsGetError = StubError()
+        let (viewModel, _, _) = makeViewModel(convex: convex)
+
+        await viewModel.load()
+
+        XCTAssertNil(viewModel.loadError)
     }
 
     func testSignOutTransitionsAuthToSignedOut() async throws {

@@ -8,24 +8,8 @@ import SwiftUI
 import WhistleCore
 
 struct ProjectPicker: View {
-    /// Presentation style -- `.standard` is the original searchable
-    /// `Picker` (kept for any other host); `.rail` is the capture-panel-
-    /// redesign spec's departure-board look (file change #4/ProjectPicker
-    /// section): a borderless `Menu` labeled "TO: <NAME>". Both styles
-    /// share the same `selectedProjectId` binding and `selectProject`
-    /// persistence flow -- only the presentation forks, never the
-    /// selection logic.
-    enum Style {
-        case standard
-        case rail
-    }
-
     let projects: [Project]
     @Binding var selectedProjectId: String?
-    /// Set by `CaptureViewModel` on the "Duplicate as new capture" pre-fill
-    /// path (plan U8) so the field can request first-responder focus.
-    var isFocused: FocusState<Bool>.Binding?
-    var style: Style = .standard
 
     @State private var searchText: String = ""
 
@@ -41,12 +25,7 @@ struct ProjectPicker: View {
     }
 
     var body: some View {
-        switch style {
-        case .standard:
-            standardBody
-        case .rail:
-            railBody
-        }
+        standardBody
     }
 
     @ViewBuilder
@@ -70,59 +49,11 @@ struct ProjectPicker: View {
         }
     }
 
-    /// Rail presentation: "TO: <PROJECT NAME>" in the destination style
-    /// (monospaced bold ~10.5pt, tracking ~0.22em, amber instrumentation
-    /// accent) -- a borderless `Menu` so it reads as a departure-board
-    /// destination rather than a form control.
-    private var railBody: some View {
-        Menu {
-            let groups = ProjectPicker.groupedByOrg(projects)
-            if ProjectPicker.distinctOrgLabelCount(projects) > 1 {
-                ForEach(groups) { group in
-                    if let orgLabel = group.orgLabel {
-                        Section(orgLabel) {
-                            ForEach(group.projects) { project in
-                                Button(project.name) {
-                                    selectedProjectId = project.id
-                                }
-                            }
-                        }
-                    } else {
-                        ForEach(group.projects) { project in
-                            Button(project.name) {
-                                selectedProjectId = project.id
-                            }
-                        }
-                    }
-                }
-            } else {
-                ForEach(projects) { project in
-                    Button(project.name) {
-                        selectedProjectId = project.id
-                    }
-                }
-            }
-        } label: {
-            Text("TO: \((selectedProject?.name ?? "—").uppercased())")
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .tracking(2.3)
-                .foregroundColor(PanelTheme.accentAmber)
-                .lineLimit(1)
-        }
-        .menuStyle(.borderlessButton)
-        // Vertical-only: the label must stay one line but accept horizontal
-        // compression so a long project name truncates in place instead of
-        // widening the status rail (PR #5 review).
-        .fixedSize(horizontal: false, vertical: true)
-        .disabled(projects.isEmpty)
-        .modifier(OptionalFocused(isFocused: isFocused))
-    }
-
-    // MARK: - Org grouping (multi-org plan, rail style only)
+    // MARK: - Org grouping (multi-org plan, used by `DestinationPicker`)
 
     /// One `Section`'s worth of projects sharing an `orgLabel` -- `orgLabel`
     /// is `nil` for the leading group of legacy projects that predate
-    /// multi-org (no header rendered for that group, see `railBody`).
+    /// multi-org (no header rendered for that group).
     struct ProjectOrgGroup: Identifiable {
         let orgLabel: String?
         let projects: [Project]
@@ -166,23 +97,8 @@ struct ProjectPicker: View {
     }
 
     /// Count of distinct non-nil `orgLabel`s -- the gate for whether
-    /// `railBody` sections the menu at all (spec: only when >1).
+    /// `DestinationPicker` sections projects by org (spec: only when >1).
     static func distinctOrgLabelCount(_ projects: [Project]) -> Int {
         Set(projects.compactMap(\.orgLabel)).count
-    }
-}
-
-/// Applies `.focused(_:)` only when a `FocusState` binding was actually
-/// supplied -- `ProjectPicker`'s `isFocused` is optional (only set on the
-/// duplicate-as-new-capture pre-fill path).
-private struct OptionalFocused: ViewModifier {
-    let isFocused: FocusState<Bool>.Binding?
-
-    func body(content: Content) -> some View {
-        if let isFocused {
-            content.focused(isFocused)
-        } else {
-            content
-        }
     }
 }

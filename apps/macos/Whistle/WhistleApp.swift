@@ -57,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var historyWindowController: HistoryWindowController?
     private var notificationService: NotificationService?
     private var settingsWindowController: SettingsWindowController?
+    private var conductorController: ConductorController?
     private var onboardingWindowController: OnboardingWindowController?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -283,13 +284,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let historyWindow = HistoryWindowController(viewModel: historyViewModel)
         self.historyWindowController = historyWindow
 
+        let conductor = Self.makeConductorController()
+        self.conductorController = conductor
+
         let capturePanel = CapturePanelController(
             store: store,
             refreshProjectsIfStale: { [weak projectsSyncCoordinator] in
                 Task { await projectsSyncCoordinator?.refreshIfStale() }
             },
             authStateProvider: { [weak auth] in auth?.state ?? .signedOut },
-            requestSignIn: { [weak auth] in Task { await auth?.signIn() } }
+            requestSignIn: { [weak auth] in Task { await auth?.signIn() } },
+            conductorTargetsProvider: { [weak conductor] in conductor?.targets ?? [] },
+            defaultConductorTargetId: { [weak conductor] in conductor?.defaultTarget?.id },
+            sendToConductor: { sessionId, messageId, text in
+                await conductor.send(text: text, messageId: messageId, to: sessionId)
+            },
+            prepareConductor: { [weak conductor] in Task { await conductor?.prepare() } },
+            reconnectConductor: {
+                await conductor.connect()
+                return conductor.state == .connected
+            },
+            openConductorSettings: { [weak self] in self?.showSettings(section: .conductor) }
         )
         capturePanel.updateAuthenticationState(auth.state, errorMessage: auth.lastSignInErrorMessage)
         capturePanel.onHistoryRequested = { [weak self] in self?.showHistory() }
@@ -362,14 +377,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // after a relaunch, e.g. the screen-recording grant's relaunch)
 
     private func showOnboardingIfNeeded() {
-        guard let auth = authController, let convexService, let capturePanelController else { return }
+        guard let conductorController, let capturePanelController else { return }
+        // The test host launches this app on every `xcodebuild test`. Opening
+        // the wizard there would ask for permissions and write the onboarding
+        // state into UserDefaults. Onboarding tests drive OnboardingViewModel
+        // with in-memory stores instead (see AGENTS.md "Testing").
+        guard !Self.isRunningUnderTest else { return }
 
         let stateStore = UserDefaultsOnboardingStateStore()
-        guard !stateStore.load().completed else { return }
+        // Migrate before deciding: users who finished the older wizard are
+        // brought back once for the Conductor setup.
+        guard !stateStore.load().migrated().completed else { return }
 
         let viewModel = OnboardingViewModel(
-            auth: auth,
-            convex: convexService,
+            conductor: conductorController,
             permissions: .system(),
             screenRecording: .system(),
             stateStore: stateStore
@@ -377,8 +398,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewModel.onTriggerTestCapture = { [weak capturePanelController] in
             capturePanelController?.trigger()
         }
-        viewModel.onOpenSettings = { [weak self] in
-            self?.showSettings()
+        viewModel.onOpenSettings = { [weak self] section in
+            self?.showSettings(section: section)
         }
 
         // The guided test capture goes through the REAL capture panel; its
@@ -492,9 +513,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showSettings(section: SettingsSection = .general) {
         if settingsWindowController == nil {
-            guard let auth = authController, let convexService else { return }
+            guard let auth = authController, let convexService, let conductorController else { return }
             let viewModel = SettingsViewModel(convex: convexService, auth: auth)
-            settingsWindowController = SettingsWindowController(viewModel: viewModel)
+            settingsWindowController = SettingsWindowController(viewModel: viewModel, conductor: conductorController)
         }
         settingsWindowController?.show(section: section)
     }
@@ -543,6 +564,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ProcessInfo.processInfo.environment["WHISTLE_TESTING"] == "1"
             || NSClassFromString("XCTestCase") != nil
     }()
+
+    /// Same carve-out again: under test nothing may touch the Keychain, the
+    /// browser or a real listener. Neither mode reads the Keychain or the
+    /// network here -- `ConductorController` does so on user action only.
+    private static func makeConductorController() -> ConductorController {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+        if isRunningUnderTest {
+            return ConductorController(
+                settingsStore: InMemoryConductorSettingsStore(),
+                credentialStore: InMemoryConductorCredentialStore(),
+                browser: UnavailableOAuthBrowserFlow(),
+                clientVersion: version
+            )
+        }
+        return ConductorController(
+            settingsStore: UserDefaultsConductorSettingsStore(),
+            credentialStore: KeychainConductorCredentialStore(),
+            browser: LoopbackBrowserFlow(),
+            clientVersion: version
+        )
+    }
 
     private static func makeInteractiveLogin(authProvider: any WhistleAuthProvider) -> @Sendable () async throws -> Void {
         {
@@ -654,4 +696,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fatalError("ConvexMobile unavailable — WhistleCore was built without the convex-swift dependency")
         #endif
     }
+}
+
+/// Stands in for the loopback sign-in under test.
+private struct UnavailableOAuthBrowserFlow: OAuthBrowserFlow {
+    func prepare() async throws -> URL { throw ConductorConnectionError.signInCancelled }
+    func authorize(_ url: URL) async throws -> URL { throw ConductorConnectionError.signInCancelled }
+    func cancel() {}
 }

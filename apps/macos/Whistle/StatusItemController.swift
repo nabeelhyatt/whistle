@@ -168,7 +168,7 @@ public final class StatusItemController: NSObject {
         case .reauthRequired:
             title = "Sign-in required…"
         case .signedOut:
-            title = "Sign In…"
+            title = "Sign in for cloud planning…"
         }
         let item = NSMenuItem(title: title, action: #selector(accountClicked), keyEquivalent: "")
         item.target = self
